@@ -1,0 +1,12 @@
+# Local Windows shortcuts (contain machine-specific paths)
+*.lnk
+
+# Logs & binaries
+*.log
+*.zip
+*.exe
+
+# OS metadata
+Thumbs.db
+.DS_Store
+desktop.ini
