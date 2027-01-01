@@ -1,6 +1,8 @@
 ﻿param(
     [ValidateSet('auto', 'dxgi-nvenc', 'd3d11-nvenc', 'qsv-zc', 'amf-d3d11', 'cpu-x264')]
     [string]$Encoder = 'auto',
+    [ValidateSet('ultra', 'balanced', 'quality')]
+    [string]$LatencyMode = 'balanced',
     [string]$OpenN3Dir = 'D:\OpenN3Display',
     [int]$Width = 1920,
     [int]$Height = 1080,
@@ -16,6 +18,9 @@ $ErrorActionPreference = 'Stop'
 
 . (Join-Path $PSScriptRoot 'N3StreamCommon.ps1')
 Initialize-N3Types
+
+$profile = Get-N3LatencyProfile -LatencyMode $LatencyMode
+$effectiveNoHud = $NoHud -or $profile.ForceNoHud
 
 $adb = Join-Path $OpenN3Dir 'bin\adb.exe'
 $nativeSender = Join-Path $OpenN3Dir 'bin\n3_dxgi_nvenc.exe'
@@ -43,17 +48,17 @@ if ($Encoder -eq 'auto') {
         throw "No usable H.264 encoder found. Details: $($probe.Details | ConvertTo-Json -Compress)"
     }
     $selectedEncoder = $probe.Selected
-    Write-Info "Auto-selected encoder: $selectedEncoder"
+    Write-Info "Auto-selected encoder: $selectedEncoder (latency=$LatencyMode, max-queued=$($profile.MaxQueued), nframes=$($profile.NFrames))"
 } else {
     $probe = Test-N3Encoders -NativeExe $nativeSender -FfmpegExe $ffmpegExe -Only $Encoder
     if (-not $probe.Selected) {
         throw "Requested encoder '$Encoder' is unavailable: $($probe.Details[$Encoder])"
     }
     $selectedEncoder = $Encoder
-    Write-Info "Using encoder: $selectedEncoder"
+    Write-Info "Using encoder: $selectedEncoder (latency=$LatencyMode, max-queued=$($profile.MaxQueued), nframes=$($profile.NFrames))"
 }
 
-# 2. Inspect target DXGI output (used to select zero-copy vs cross-adapter QSV)
+# 2. Inspect target DXGI output
 $outs = [N3DisplayHelper]::GetDesktopOutputs()
 $targetOut = $outs | Where-Object { $_.OutputIndex -eq $OutputIdx } | Select-Object -First 1
 if (-not $targetOut) {
@@ -61,7 +66,7 @@ if (-not $targetOut) {
 }
 Write-Info "Target display: output=$OutputIdx ($($targetOut.DeviceName), $($targetOut.AdapterName), $($targetOut.Width)x$($targetOut.Height)@$($targetOut.RefreshHz)Hz)"
 
-# 3. Connect to DJI Goggles N3 (e3t_zv300 root ADB)
+# 3. Connect to DJI Goggles N3
 $dev = Find-N3Device -AdbExe $adb
 $serial = $dev.Serial
 Write-Info "Connected: $serial (e3t_zv300, fw $($dev.Firmware), root ADB)"
@@ -80,8 +85,8 @@ try {
     Stop-N3StockUi -AdbExe $adb -Serial $serial
     Write-Info 'Stock UI stopped cleanly'
 
-    Write-Info "Launching receiver: $remoteRx (${Width}x${Height})"
-    Start-N3Receiver -AdbExe $adb -Serial $serial -RemoteRx $remoteRx -RemoteLog $remoteLog -Port $port -Width $Width -Height $Height -NoHud:$NoHud
+    Write-Info "Launching receiver: $remoteRx (${Width}x${Height}, nframes=$($profile.NFrames), max-queued=$($profile.MaxQueued), noHud=$effectiveNoHud)"
+    Start-N3Receiver -AdbExe $adb -Serial $serial -RemoteRx $remoteRx -RemoteLog $remoteLog -Port $port -Width $Width -Height $Height -NFrames $profile.NFrames -MaxQueued $profile.MaxQueued -NoHud:$effectiveNoHud
     Write-Info "Receiver is listening on port $port"
 
     $tr = Resolve-N3Transport -AdbExe $adb -Serial $serial -RndisHost $rndisHost -Port $port -UsbAdbOnly:$UsbAdbOnly
@@ -99,20 +104,21 @@ try {
             '--height', "$Height",
             '--bitrate', "$bitrateBps",
             '--gop', '120',
+            '--idr-refresh-sec', "$($profile.IdrRefreshSec)",
             '--reconnect-sec', '10',
             '--output', "$OutputIdx"
         )
         if ($DurationSec -gt 0) {
             $senderArgs += @('--duration', "$DurationSec")
         }
-        Write-Info "Starting dxgi-nvenc stream (${Width}x${Height}@${Fps}fps, ${BitrateMbps}Mbps). Press Ctrl+C to stop."
+        Write-Info "Starting dxgi-nvenc stream (${Width}x${Height}@${Fps}fps, ${BitrateMbps}Mbps, idrRefresh=$($profile.IdrRefreshSec)s). Press Ctrl+C to stop."
         & $nativeSender @senderArgs
         $ec = $LASTEXITCODE
         Write-Info "Sender exited with code $ec"
         if ($ec -ne 0) { throw "n3_dxgi_nvenc exited with code $ec" }
     } else {
-        $ffArgs = Build-N3FfmpegArgs -Mode $selectedEncoder -OutputIdx $OutputIdx -AdapterVendorId $targetOut.VendorId -Width $Width -Height $Height -Fps $Fps -BitrateMbps $BitrateMbps -Gop 120
-        Write-Info "Starting $selectedEncoder stream (${Width}x${Height}@${Fps}fps, ${BitrateMbps}Mbps). Press Ctrl+C to stop."
+        $ffArgs = Build-N3FfmpegArgs -Mode $selectedEncoder -OutputIdx $OutputIdx -AdapterVendorId $targetOut.VendorId -Width $Width -Height $Height -Fps $Fps -BitrateMbps $BitrateMbps -Gop 120 -VbvDivisor $profile.VbvDivisor
+        Write-Info "Starting $selectedEncoder stream (${Width}x${Height}@${Fps}fps, ${BitrateMbps}Mbps, vbvDiv=$($profile.VbvDivisor)). Press Ctrl+C to stop."
         $streamer = New-Object N3FfmpegStreamer($ffmpegExe, $ffArgs, $tr.Host, $port)
         try {
             $ec = $streamer.Run($DurationSec, $true)

@@ -1,6 +1,8 @@
 ﻿param(
     [ValidateSet('auto', 'dxgi-nvenc', 'd3d11-nvenc', 'qsv-zc', 'amf-d3d11', 'cpu-x264')]
     [string]$Encoder = 'auto',
+    [ValidateSet('ultra', 'balanced', 'quality')]
+    [string]$LatencyMode = 'ultra',
     [string]$OpenN3Dir = 'D:\OpenN3Display',
     [int]$Width = 1920,
     [int]$Height = 1080,
@@ -15,6 +17,9 @@ $ErrorActionPreference = 'Stop'
 
 . (Join-Path $PSScriptRoot 'N3StreamCommon.ps1')
 Initialize-N3Types
+
+$profile = Get-N3LatencyProfile -LatencyMode $LatencyMode
+$effectiveNoHud = $NoHud -or $profile.ForceNoHud
 
 $adb = Join-Path $OpenN3Dir 'bin\adb.exe'
 $nativeSender = Join-Path $OpenN3Dir 'bin\n3_dxgi_nvenc.exe'
@@ -57,7 +62,7 @@ try {
         }
     }
 
-    # 1. Detect / validate encoder (auto picks lowest-latency working GPU encoder, fallback CPU x264)
+    # 1. Detect / validate encoder
     if ($Encoder -eq 'auto') {
         $probe = Test-N3Encoders -NativeExe $nativeSender -FfmpegExe $ffmpegExe -First
         if (-not $probe.Selected) {
@@ -71,7 +76,7 @@ try {
         }
         $selectedEncoder = $Encoder
     }
-    Write-Info "Selected encoder: $selectedEncoder"
+    Write-Info "Selected encoder: $selectedEncoder (latency=$LatencyMode, max-queued=$($profile.MaxQueued), nframes=$($profile.NFrames))"
 
     # 2. Switch Windows to Extend mode and locate virtual secondary display
     Write-Info 'Enabling Extend mode for virtual display...'
@@ -105,7 +110,7 @@ try {
     }
     Write-Info "Selected virtual output=$($virtualOut.OutputIndex) ($($virtualOut.DeviceName), $($virtualOut.AdapterName), $($virtualOut.Width)x$($virtualOut.Height)@$($virtualOut.RefreshHz)Hz)"
 
-    # 3. Connect to N3 (e3t_zv300 root ADB)
+    # 3. Connect to N3
     $dev = Find-N3Device -AdbExe $adb
     $serial = $dev.Serial
     Write-Info "Connected: $serial (e3t_zv300, fw $($dev.Firmware), root ADB)"
@@ -115,11 +120,11 @@ try {
     $sha12 = Sync-N3Receiver -AdbExe $adb -Serial $serial -RxLocal $rxLocal -RxManifest $rxManifest -RemoteDir $remoteDir -RemoteRx $remoteRx
     Write-Info "Receiver binary SHA-256 OK ($sha12)"
 
-    # 5. Stop stock UI & start receiver
+    # 5. Stop stock UI & start low-latency receiver
     Write-Info 'Stopping stock DJI UI...'
     $stockUiStopped = $true
     Stop-N3StockUi -AdbExe $adb -Serial $serial
-    Start-N3Receiver -AdbExe $adb -Serial $serial -RemoteRx $remoteRx -RemoteLog $remoteLog -Port $port -Width $Width -Height $Height -NoHud:$NoHud
+    Start-N3Receiver -AdbExe $adb -Serial $serial -RemoteRx $remoteRx -RemoteLog $remoteLog -Port $port -Width $Width -Height $Height -NFrames $profile.NFrames -MaxQueued $profile.MaxQueued -NoHud:$effectiveNoHud
 
     # 6. Transport selection
     $tr = Resolve-N3Transport -AdbExe $adb -Serial $serial -RndisHost $rndisHost -Port $port -UsbAdbOnly:$UsbAdbOnly
@@ -139,6 +144,7 @@ try {
                 '--height', "$Height",
                 '--bitrate', "$bitrateBps",
                 '--gop', '120',
+                '--idr-refresh-sec', "$($profile.IdrRefreshSec)",
                 '--reconnect-sec', '10',
                 '--output', "$($virtualOut.OutputIndex)",
                 '--duration', "$DurationSec"
@@ -149,7 +155,7 @@ try {
             Write-Info "Sender exited with code $ec"
             if ($ec -ne 0) { throw "n3_dxgi_nvenc exited with code $ec" }
         } else {
-            $ffArgs = Build-N3FfmpegArgs -Mode $selectedEncoder -OutputIdx $virtualOut.OutputIndex -AdapterVendorId $virtualOut.VendorId -Width $Width -Height $Height -Fps $Fps -BitrateMbps $BitrateMbps -Gop 120
+            $ffArgs = Build-N3FfmpegArgs -Mode $selectedEncoder -OutputIdx $virtualOut.OutputIndex -AdapterVendorId $virtualOut.VendorId -Width $Width -Height $Height -Fps $Fps -BitrateMbps $BitrateMbps -Gop 120 -VbvDivisor $profile.VbvDivisor
             Write-Info "Smoke test: $selectedEncoder for ${DurationSec}s on output $($virtualOut.OutputIndex)..."
             $ffStreamer = New-Object N3FfmpegStreamer($ffmpegExe, $ffArgs, $tr.Host, $port)
             $ec = $ffStreamer.Run($DurationSec, $true)
@@ -158,7 +164,7 @@ try {
         return
     }
 
-    # 8. Start background sender for interactive Privacy Screen
+    # 8. Start background sender
     if ($selectedEncoder -eq 'dxgi-nvenc') {
         $bitrateBps = $BitrateMbps * 1000000
         $senderArgs = @(
@@ -170,6 +176,7 @@ try {
             '--height', "$Height",
             '--bitrate', "$bitrateBps",
             '--gop', '120',
+            '--idr-refresh-sec', "$($profile.IdrRefreshSec)",
             '--reconnect-sec', '10',
             '--output', "$($virtualOut.OutputIndex)"
         )
@@ -180,12 +187,12 @@ try {
         $psi.CreateNoWindow = $true
         $senderProc = [System.Diagnostics.Process]::Start($psi)
     } else {
-        $ffArgs = Build-N3FfmpegArgs -Mode $selectedEncoder -OutputIdx $virtualOut.OutputIndex -AdapterVendorId $virtualOut.VendorId -Width $Width -Height $Height -Fps $Fps -BitrateMbps $BitrateMbps -Gop 120
+        $ffArgs = Build-N3FfmpegArgs -Mode $selectedEncoder -OutputIdx $virtualOut.OutputIndex -AdapterVendorId $virtualOut.VendorId -Width $Width -Height $Height -Fps $Fps -BitrateMbps $BitrateMbps -Gop 120 -VbvDivisor $profile.VbvDivisor
         $ffStreamer = New-Object N3FfmpegStreamer($ffmpegExe, $ffArgs, $tr.Host, $port)
         $ffStreamer.StartBackground()
     }
 
-    # 9. Show sleek fullscreen privacy overlay on primary physical screen ONLY
+    # 9. Fullscreen privacy overlay on primary physical screen ONLY
     [System.Windows.Forms.Application]::EnableVisualStyles()
     $priBounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
 
@@ -200,10 +207,10 @@ try {
     $blackForm.ShowInTaskbar = $true
 
     $panel = New-Object System.Windows.Forms.Panel
-    $panel.Size = New-Object System.Drawing.Size(760, 310)
+    $panel.Size = New-Object System.Drawing.Size(780, 320)
     $panel.Location = New-Object System.Drawing.Point(
-        [int](($priBounds.Width - 760) / 2),
-        [int](($priBounds.Height - 310) / 2)
+        [int](($priBounds.Width - 780) / 2),
+        [int](($priBounds.Height - 320) / 2)
     )
     $panel.BackColor = [System.Drawing.Color]::Transparent
 
@@ -213,29 +220,37 @@ try {
     $statusLbl.ForeColor = [System.Drawing.Color]::FromArgb(243, 244, 246)
     $statusLbl.TextAlign = [System.Drawing.ContentAlignment]::MiddleCenter
     $statusLbl.Location = New-Object System.Drawing.Point(0, 10)
-    $statusLbl.Size = New-Object System.Drawing.Size(760, 56)
+    $statusLbl.Size = New-Object System.Drawing.Size(780, 56)
 
     $infoLbl = New-Object System.Windows.Forms.Label
-    $infoLbl.Text = "虚拟副屏 ${Width}×${Height}  ·  $Fps fps  ·  $BitrateMbps Mbps  ·  $selectedEncoder  ·  $($tr.Label)"
-    $infoLbl.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 12)
+    $infoLbl.Text = "虚拟副屏 ${Width}×${Height}  ·  $Fps fps  ·  $BitrateMbps Mbps  ·  $selectedEncoder  ·  $LatencyMode  ·  $($tr.Label)"
+    $infoLbl.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 11.5)
     $infoLbl.ForeColor = [System.Drawing.Color]::FromArgb(76, 195, 138)
     $infoLbl.TextAlign = [System.Drawing.ContentAlignment]::MiddleCenter
     $infoLbl.Location = New-Object System.Drawing.Point(0, 74)
-    $infoLbl.Size = New-Object System.Drawing.Size(760, 32)
+    $infoLbl.Size = New-Object System.Drawing.Size(780, 32)
+
+    $liveStatLbl = New-Object System.Windows.Forms.Label
+    $liveStatLbl.Text = "队列上限: $($profile.MaxQueued) 帧  ·  解码池: $($profile.NFrames) 帧  ·  单次合包直发已启用"
+    $liveStatLbl.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9.5)
+    $liveStatLbl.ForeColor = [System.Drawing.Color]::FromArgb(120, 160, 220)
+    $liveStatLbl.TextAlign = [System.Drawing.ContentAlignment]::MiddleCenter
+    $liveStatLbl.Location = New-Object System.Drawing.Point(0, 108)
+    $liveStatLbl.Size = New-Object System.Drawing.Size(780, 24)
 
     $tipLbl = New-Object System.Windows.Forms.Label
     $tipLbl.Text = "将视频或模拟器窗口拖到屏幕右侧，或按  Win + Shift + →  直接移入眼镜`n按  ESC  或点击左下方按钮可临时隐藏黑屏操作桌面（眼镜画面保持不断）"
     $tipLbl.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 10.5)
     $tipLbl.ForeColor = [System.Drawing.Color]::FromArgb(156, 163, 175)
     $tipLbl.TextAlign = [System.Drawing.ContentAlignment]::MiddleCenter
-    $tipLbl.Location = New-Object System.Drawing.Point(0, 126)
-    $tipLbl.Size = New-Object System.Drawing.Size(760, 58)
+    $tipLbl.Location = New-Object System.Drawing.Point(0, 146)
+    $tipLbl.Size = New-Object System.Drawing.Size(780, 56)
 
     $btnHide = New-Object System.Windows.Forms.Button
     $btnHide.Text = '临时隐藏黑屏（操作桌面）'
     $btnHide.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 11)
     $btnHide.Size = New-Object System.Drawing.Size(240, 48)
-    $btnHide.Location = New-Object System.Drawing.Point(128, 214)
+    $btnHide.Location = New-Object System.Drawing.Point(138, 224)
     $btnHide.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
     $btnHide.FlatAppearance.BorderColor = [System.Drawing.Color]::FromArgb(62, 68, 82)
     $btnHide.FlatAppearance.BorderSize = 1
@@ -247,17 +262,16 @@ try {
     $btnStop.Text = '停止投屏并恢复电脑屏幕'
     $btnStop.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 11, [System.Drawing.FontStyle]::Bold)
     $btnStop.Size = New-Object System.Drawing.Size(240, 48)
-    $btnStop.Location = New-Object System.Drawing.Point(392, 214)
+    $btnStop.Location = New-Object System.Drawing.Point(402, 224)
     $btnStop.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
     $btnStop.FlatAppearance.BorderSize = 0
     $btnStop.BackColor = [System.Drawing.Color]::FromArgb(196, 62, 62)
     $btnStop.ForeColor = [System.Drawing.Color]::White
     $btnStop.Cursor = [System.Windows.Forms.Cursors]::Hand
 
-    $panel.Controls.AddRange(@($statusLbl, $infoLbl, $tipLbl, $btnHide, $btnStop))
+    $panel.Controls.AddRange(@($statusLbl, $infoLbl, $liveStatLbl, $tipLbl, $btnHide, $btnStop))
     $blackForm.Controls.Add($panel)
 
-    # Floating mini-bar shown while blackout is temporarily hidden
     $miniBar = New-Object System.Windows.Forms.Form
     $miniBar.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None
     $miniBar.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
@@ -329,6 +343,9 @@ try {
     $timer = New-Object System.Windows.Forms.Timer
     $timer.Interval = 1000
     $timer.Add_Tick({
+        if ($ffStreamer -and $ffStreamer.IsRunning) {
+            $liveStatLbl.Text = ("实时: {0:F1} fps  ·  {1:F2} Mbps  ·  发送耗时 {2:F2} ms  ·  队列上限 {3} 帧" -f $ffStreamer.CurrentFps, $ffStreamer.CurrentMbps, $ffStreamer.LastSendMs, $profile.MaxQueued)
+        }
         $dead = $false
         $errMsg = ''
         if ($senderProc -and $senderProc.HasExited) {

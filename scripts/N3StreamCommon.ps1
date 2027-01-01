@@ -1,5 +1,6 @@
 ﻿# Shared multi-GPU streaming engine for DJI Goggles N3 (VIDEO0 zero-copy).
 # Supports NVIDIA (dxgi-nvenc / d3d11-nvenc), Intel (qsv-zc), AMD (amf-d3d11), and CPU (cpu-x264).
+# Latency presets: ultra | balanced | quality
 
 $script:N3CommonTypesLoaded = $false
 
@@ -193,6 +194,7 @@ using System.Threading;
 public sealed class N3FfmpegStreamer : IDisposable {
     static readonly byte[] AUD = new byte[] { 0x00, 0x00, 0x00, 0x01, 0x09 };
     const int MAX_PENDING_BYTES = 4 * 1024 * 1024;
+    const int READ_CHUNK_BYTES = 16384; // smaller chunk for lower frame-dispatch latency
 
     readonly string _ffmpegExe;
     readonly string _arguments;
@@ -205,6 +207,10 @@ public sealed class N3FfmpegStreamer : IDisposable {
     volatile string _lastError = "";
     long _frames;
     long _bytes;
+    double _currentFps;
+    double _currentMbps;
+    double _lastSendMs;
+    readonly object _statLock = new object();
 
     Process _proc;
     TcpClient _client;
@@ -217,6 +223,9 @@ public sealed class N3FfmpegStreamer : IDisposable {
     public int ExitCode { get { return _exitCode; } }
     public string LastError { get { return _lastError; } }
     public long Frames { get { return Interlocked.Read(ref _frames); } }
+    public double CurrentFps { get { lock (_statLock) return _currentFps; } }
+    public double CurrentMbps { get { lock (_statLock) return _currentMbps; } }
+    public double LastSendMs { get { lock (_statLock) return _lastSendMs; } }
 
     public N3FfmpegStreamer(string ffmpegExe, string arguments, string host, int port) {
         _ffmpegExe = ffmpegExe;
@@ -235,14 +244,27 @@ public sealed class N3FfmpegStreamer : IDisposable {
         return -1;
     }
 
-    static void WriteFrame(NetworkStream ns, byte[] buf, int offset, int count) {
-        byte[] hdr = new byte[4];
-        hdr[0] = (byte)(count & 0xFF);
-        hdr[1] = (byte)((count >> 8) & 0xFF);
-        hdr[2] = (byte)((count >> 16) & 0xFF);
-        hdr[3] = (byte)((count >> 24) & 0xFF);
-        ns.Write(hdr, 0, 4);
-        ns.Write(buf, offset, count);
+    static double WriteFrame(NetworkStream ns, byte[] buf, int offset, int count, Stopwatch sendSw, byte[] pktBuf) {
+        sendSw.Restart();
+        int total = count + 4;
+        if (total <= pktBuf.Length) {
+            pktBuf[0] = (byte)(count & 0xFF);
+            pktBuf[1] = (byte)((count >> 8) & 0xFF);
+            pktBuf[2] = (byte)((count >> 16) & 0xFF);
+            pktBuf[3] = (byte)((count >> 24) & 0xFF);
+            Buffer.BlockCopy(buf, offset, pktBuf, 4, count);
+            ns.Write(pktBuf, 0, total); // single syscall per AU cuts latency vs 2 writes
+        } else {
+            byte[] hdr = new byte[4];
+            hdr[0] = (byte)(count & 0xFF);
+            hdr[1] = (byte)((count >> 8) & 0xFF);
+            hdr[2] = (byte)((count >> 16) & 0xFF);
+            hdr[3] = (byte)((count >> 24) & 0xFF);
+            ns.Write(hdr, 0, 4);
+            ns.Write(buf, offset, count);
+        }
+        sendSw.Stop();
+        return sendSw.Elapsed.TotalMilliseconds;
     }
 
     string GetTailErrors() {
@@ -264,6 +286,7 @@ public sealed class N3FfmpegStreamer : IDisposable {
             _client = new TcpClient();
             _client.NoDelay = true;
             _client.SendTimeout = 5000;
+            _client.SendBufferSize = 65536; // cap kernel send queue to avoid stale-frame buildup
             IAsyncResult ar = _client.BeginConnect(_host, _port, null, null);
             if (!ar.AsyncWaitHandle.WaitOne(6000) || !_client.Connected) {
                 throw new IOException("Timed out connecting to " + _host + ":" + _port);
@@ -300,14 +323,17 @@ public sealed class N3FfmpegStreamer : IDisposable {
             _stderrThread.Start();
 
             Stream stdout = _proc.StandardOutput.BaseStream;
-            byte[] readBuf = new byte[65536];
+            byte[] readBuf = new byte[READ_CHUNK_BYTES];
+            byte[] pktBuf = new byte[256 * 1024];
             byte[] pending = new byte[256 * 1024];
             int pendingLen = 0;
 
             Stopwatch sw = Stopwatch.StartNew();
+            Stopwatch sendSw = new Stopwatch();
             double winStart = sw.Elapsed.TotalSeconds;
             long winFrames = 0;
             long winBytes = 0;
+            double lastSendMs = 0;
 
             while (!_stopRequested) {
                 if (durationSec > 0 && sw.Elapsed.TotalSeconds >= durationSec) {
@@ -315,12 +341,11 @@ public sealed class N3FfmpegStreamer : IDisposable {
                 }
                 int n = stdout.Read(readBuf, 0, readBuf.Length);
                 if (n <= 0) {
-                    // Flush trailing AU on natural EOF
                     if (!_stopRequested && pendingLen > 5) {
                         int fp = FindAud(pending, pendingLen, 0);
                         if (fp >= 0 && pendingLen > fp + 5) {
                             int auLen = pendingLen - fp;
-                            WriteFrame(ns, pending, fp, auLen);
+                            lastSendMs = WriteFrame(ns, pending, fp, auLen, sendSw, pktBuf);
                             Interlocked.Increment(ref _frames);
                             Interlocked.Add(ref _bytes, auLen);
                         }
@@ -350,7 +375,7 @@ public sealed class N3FfmpegStreamer : IDisposable {
                     int p1 = FindAud(pending, pendingLen, p0 + 5);
                     if (p1 < 0) break;
                     int auLen = p1 - p0;
-                    WriteFrame(ns, pending, p0, auLen);
+                    lastSendMs = WriteFrame(ns, pending, p0, auLen, sendSw, pktBuf);
                     Interlocked.Increment(ref _frames);
                     Interlocked.Add(ref _bytes, auLen);
                     winFrames++;
@@ -369,11 +394,18 @@ public sealed class N3FfmpegStreamer : IDisposable {
                 }
 
                 double now = sw.Elapsed.TotalSeconds;
-                if (printStats && now - winStart >= 0.5) {
+                if (now - winStart >= 0.5) {
                     double dt = now - winStart;
                     double fps = winFrames / dt;
                     double mbps = (winBytes * 8.0) / (dt * 1000000.0);
-                    Console.WriteLine(string.Format("STATS frames={0} fps={1:F1} mbps={2:F2}", Interlocked.Read(ref _frames), fps, mbps));
+                    lock (_statLock) {
+                        _currentFps = fps;
+                        _currentMbps = mbps;
+                        _lastSendMs = lastSendMs;
+                    }
+                    if (printStats) {
+                        Console.WriteLine(string.Format("STATS frames={0} fps={1:F1} mbps={2:F2} send_ms={3:F2}", Interlocked.Read(ref _frames), fps, mbps, lastSendMs));
+                    }
                     winStart = now;
                     winFrames = 0;
                     winBytes = 0;
@@ -386,7 +418,7 @@ public sealed class N3FfmpegStreamer : IDisposable {
                 double total = Math.Max(0.001, sw.Elapsed.TotalSeconds);
                 double avgFps = finalFrames / total;
                 double avgMbps = (finalBytes * 8.0) / (total * 1000000.0);
-                Console.WriteLine(string.Format("STATS_DONE frames={0} fps={1:F1} mbps={2:F2} elapsed={3:F2}s", finalFrames, avgFps, avgMbps, total));
+                Console.WriteLine(string.Format("STATS_DONE frames={0} fps={1:F1} mbps={2:F2} send_ms={3:F2} elapsed={4:F2}s", finalFrames, avgFps, avgMbps, lastSendMs, total));
             }
 
             if (!_stopRequested && finalFrames == 0) {
@@ -460,6 +492,45 @@ public sealed class N3FfmpegStreamer : IDisposable {
     }
 
     $script:N3CommonTypesLoaded = $true
+}
+
+function Get-N3LatencyProfile {
+    param(
+        [ValidateSet('ultra', 'balanced', 'quality')]
+        [string]$LatencyMode = 'balanced'
+    )
+    switch ($LatencyMode) {
+        'ultra' {
+            return [PSCustomObject]@{
+                Mode          = 'ultra'
+                MaxQueued     = 2     # minimum FIFO queue allowed by n3_video0_rx (saves ~16.7ms vs 3)
+                NFrames       = 6     # tight VC8000D frame pool
+                VbvDivisor    = 8     # ~125ms VBV cap for smooth low-latency CBR
+                IdrRefreshSec = 0     # rely on back-channel IDR (no 30s keyframe spikes)
+                ForceNoHud    = $true # avoid plane 6 OSD contention
+            }
+        }
+        'balanced' {
+            return [PSCustomObject]@{
+                Mode          = 'balanced'
+                MaxQueued     = 2
+                NFrames       = 6
+                VbvDivisor    = 6     # ~167ms VBV cap (3x tighter than 500ms)
+                IdrRefreshSec = 0
+                ForceNoHud    = $false
+            }
+        }
+        'quality' {
+            return [PSCustomObject]@{
+                Mode          = 'quality'
+                MaxQueued     = 3
+                NFrames       = 8
+                VbvDivisor    = 4     # ~250ms VBV cap for richer motion detail
+                IdrRefreshSec = 30
+                ForceNoHud    = $false
+            }
+        }
+    }
 }
 
 function Invoke-AdbRaw([string]$AdbExe, [string[]]$AdbArgs) {
@@ -557,10 +628,12 @@ function Build-N3FfmpegArgs {
         [int]$Height = 1080,
         [int]$Fps = 60,
         [int]$BitrateMbps = 12,
-        [int]$Gop = 120
+        [int]$Gop = 120,
+        [int]$VbvDivisor = 6
     )
     $br = "${BitrateMbps}M"
-    $buf = "$([Math]::Max(1, [int]($BitrateMbps / 2)))M"
+    $bufKb = [Math]::Max(512, [int]($BitrateMbps * 1000 / [Math]::Max(1, $VbvDivisor)))
+    $buf = "${bufKb}k"
 
     $commonIn = '-hide_banner -loglevel error -nostdin -fflags +nobuffer+flush_packets -flags low_delay -max_delay 0'
     $commonOut = '-an -fps_mode vfr -flush_packets 1 -f h264 pipe:1'
@@ -573,8 +646,6 @@ function Build-N3FfmpegArgs {
             return "$commonIn $in $vf $enc $commonOut"
         }
         'qsv-zc' {
-            # Use zero-copy QSV path when the target output belongs to an Intel GPU (0x8086);
-            # otherwise fall back to CPU scale -> QSV encode so cross-adapter hybrid laptops work seamlessly.
             if ($AdapterVendorId -eq 0x8086) {
                 $in = "-f lavfi -i `"ddagrab=output_idx=${OutputIdx}:framerate=${Fps}:draw_mouse=1:dup_frames=1,hwmap=derive_device=qsv:extra_hw_frames=16,vpp_qsv=w=${Width}:h=${Height}:format=nv12`""
                 $enc = "-c:v h264_qsv -preset veryfast -async_depth 1 -bf 0 -low_delay_brc 1 -look_ahead 0 -b:v $br -maxrate $br -bufsize $buf -g $Gop -aud 1"
@@ -592,7 +663,7 @@ function Build-N3FfmpegArgs {
         }
         'cpu-x264' {
             $in = "-f lavfi -i `"ddagrab=output_idx=${OutputIdx}:framerate=${Fps}:draw_mouse=1:dup_frames=1,hwdownload,format=bgra,scale=${Width}:${Height}`""
-            $enc = "-pix_fmt yuv420p -c:v libx264 -preset ultrafast -tune zerolatency -profile:v baseline -level 4.2 -bf 0 -b:v $br -maxrate $br -bufsize $buf -g $Gop -aud 1"
+            $enc = "-pix_fmt yuv420p -c:v libx264 -preset ultrafast -tune zerolatency -profile:v baseline -level 4.2 -bf 0 -x264-params `"rc-lookahead=0:sync-lookahead=0:sliced-threads=1`" -b:v $br -maxrate $br -bufsize $buf -g $Gop -aud 1"
             return "$commonIn $in $enc $commonOut"
         }
     }
@@ -671,10 +742,22 @@ function Stop-N3StockUi([string]$AdbExe, [string]$Serial) {
     Start-Sleep -Seconds 1
 }
 
-function Start-N3Receiver([string]$AdbExe, [string]$Serial, [string]$RemoteRx, [string]$RemoteLog, [int]$Port, [int]$Width, [int]$Height, [switch]$NoHud) {
+function Start-N3Receiver {
+    param(
+        [string]$AdbExe,
+        [string]$Serial,
+        [string]$RemoteRx,
+        [string]$RemoteLog,
+        [int]$Port,
+        [int]$Width,
+        [int]$Height,
+        [int]$NFrames = 6,
+        [int]$MaxQueued = 2,
+        [switch]$NoHud
+    )
     $portHex = '{0:X4}' -f $Port
     $hudFlag = if ($NoHud) { '' } else { ' --hud' }
-    $launchCmd = "nohup $RemoteRx --port $Port --width $Width --height $Height --nframes 8 --max-queued 3$hudFlag > $RemoteLog 2>&1 </dev/null &"
+    $launchCmd = "nohup $RemoteRx --port $Port --width $Width --height $Height --nframes $NFrames --max-queued $MaxQueued$hudFlag > $RemoteLog 2>&1 </dev/null &"
     $goRes = Invoke-AdbRaw $AdbExe @('-s', $Serial, 'shell', $launchCmd)
     if ($goRes.ExitCode -ne 0) { throw "Failed to launch receiver: $($goRes.Output)" }
 
