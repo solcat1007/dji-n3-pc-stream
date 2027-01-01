@@ -312,7 +312,11 @@ if ($SelfTest) {
     $st = $inp.Poll()
     $inp.Dispose()
 
-    Write-Output "SELFTEST_OK | Euler90=$([Math]::Round($e90.Yaw,1)) | N3HT=OK | DUML_VEC=OK | Proj=(dx=$dx,dy=$dy) | OpenTrackUDP=48B_OK | ControllerPoll=$($st.SourceName)"
+    # Mouse yield guard check
+    [N3DesktopControl]::ResetMouseGuard()
+    if ([N3DesktopControl]::IsYieldingToPhysicalMouse()) { throw "MouseGuard should not be yielding after reset" }
+
+    Write-Output "SELFTEST_OK | Euler90=$([Math]::Round($e90.Yaw,1)) | N3HT=OK | DUML_VEC=OK | Proj=(dx=$dx,dy=$dy) | OpenTrackUDP=48B_OK | MouseGuard=OK | ControllerPoll=$($st.SourceName)"
     exit 0
 }
 
@@ -339,11 +343,15 @@ $script:dragging = $false
 $script:dragStartX = 0; $script:dragStartY = 0; $script:dragYaw0 = 0.0; $script:dragPitch0 = 0.0
 $script:autoDemo = $false; $script:demoT = 0.0
 
-# Controller interaction state
+# Controller interaction state (SAFE DEFAULT: mouse takeover starts OFF!)
 $script:controlMode = 0 # 0=gaze-drag, 1=airmouse, 2=hybrid, 3=media, 4=off
-$script:takeoverEnabled = $true
+$script:takeoverEnabled = $false
 $script:prevBtnPri = $false; $script:prevBtnSec = $false; $script:prevBtnMode = $false
 $script:prevBtnLock = $false; $script:prevBtnAux1 = $false; $script:prevBtnAux2 = $false
+$script:prevAltSpace = $false
+$script:altSpaceGrabHwnd = [IntPtr]::Zero
+$script:altSpaceOffsetX = 0; $script:altSpaceOffsetY = 0
+$script:lastLearnNotified = -1
 $script:priDownTime = [DateTime]::MinValue
 $script:grabbedHwnd = [IntPtr]::Zero
 $script:grabWinOffsetX = 0; $script:grabWinOffsetY = 0
@@ -620,18 +628,26 @@ $lblPad = New-Object System.Windows.Forms.Label
 $lblPad.Text = '正在搜索 RC Motion 3 (2CA3:1021) / XInput / WinMM 手柄...'
 $lblPad.ForeColor = [System.Drawing.Color]::FromArgb(215, 225, 235)
 $lblPad.Location = New-Object System.Drawing.Point(16, 26)
-$lblPad.Size = New-Object System.Drawing.Size(590, 22)
+$lblPad.Size = New-Object System.Drawing.Size(446, 22)
+
+$btnLearnTrig = New-Object System.Windows.Forms.Button
+$btnLearnTrig.Text = '自动识别扳机轴'
+$btnLearnTrig.Location = New-Object System.Drawing.Point(472, 22)
+$btnLearnTrig.Size = New-Object System.Drawing.Size(144, 28)
+$btnLearnTrig.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
+$btnLearnTrig.BackColor = [System.Drawing.Color]::FromArgb(118, 76, 36)
+$btnLearnTrig.ForeColor = [System.Drawing.Color]::White
 
 $btnCalPad = New-Object System.Windows.Forms.Button
 $btnCalPad.Text = '摇杆回中校准'
-$btnCalPad.Location = New-Object System.Drawing.Point(616, 22)
-$btnCalPad.Size = New-Object System.Drawing.Size(160, 28)
+$btnCalPad.Location = New-Object System.Drawing.Point(626, 22)
+$btnCalPad.Size = New-Object System.Drawing.Size(150, 28)
 $btnCalPad.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
 $btnCalPad.BackColor = [System.Drawing.Color]::FromArgb(48, 66, 98)
 $btnCalPad.ForeColor = [System.Drawing.Color]::White
 
 $lblRaw = New-Object System.Windows.Forms.Label
-$lblRaw.Text = 'RAW: A0=--  A1=--  A2=--  |  Trig=--  |  Hz=--  |  推流附加帧: 无'
+$lblRaw.Text = 'RAW: A0=-- (Δ--)  A1=-- (Δ--)  A2=-- (Δ--)  |  Trig=--  |  Hz=--'
 $lblRaw.Font = New-Object System.Drawing.Font('Consolas', 9.0)
 $lblRaw.ForeColor = [System.Drawing.Color]::FromArgb(150, 175, 210)
 $lblRaw.Location = New-Object System.Drawing.Point(16, 54)
@@ -672,15 +688,15 @@ $cmbAxisMap.DropDownStyle = [System.Windows.Forms.ComboBoxStyle]::DropDownList
 $cmbAxisMap.Location = New-Object System.Drawing.Point(592, 80)
 $cmbAxisMap.Size = New-Object System.Drawing.Size(184, 26)
 [void]$cmbAxisMap.Items.Add('轴映射: A0=X A1=Y A2=扳机')
-[void]$cmbAxisMap.Items.Add('轴映射: A1=X A0=Y A2=扳机')
 [void]$cmbAxisMap.Items.Add('轴映射: A0=X A2=Y A1=扳机')
+[void]$cmbAxisMap.Items.Add('轴映射: A1=X A2=Y A0=扳机')
 $cmbAxisMap.SelectedIndex = 0
 
 $chkTakeover = New-Object System.Windows.Forms.CheckBox
-$chkTakeover.Text = '启用鼠标/窗口接管（随时按 Ctrl+Alt+S 一键暂停/恢复）'
+$chkTakeover.Text = '启用手柄/头追控鼠（默认关，Ctrl+Alt+S 切换；动实体鼠标让位2.5s）'
 $chkTakeover.Location = New-Object System.Drawing.Point(16, 118)
-$chkTakeover.Size = New-Object System.Drawing.Size(410, 22)
-$chkTakeover.Checked = $true
+$chkTakeover.Size = New-Object System.Drawing.Size(420, 22)
+$chkTakeover.Checked = $false
 
 $btnThrowWin = New-Object System.Windows.Forms.Button
 $btnThrowWin.Text = '把当前窗口丢进眼镜 (Ctrl+Alt+G)'
@@ -699,12 +715,12 @@ $btnWinUsb.BackColor = [System.Drawing.Color]::FromArgb(44, 52, 66)
 $btnWinUsb.ForeColor = [System.Drawing.Color]::White
 
 $lblCtrlHint = New-Object System.Windows.Forms.Label
-$lblCtrlHint.Text = '抓拖说明：把准星/光标移到任意窗口上，按住扳机超过 0.18s 即可免瞄标题栏直接拖动整窗；短按扳机 = 左键单击。'
+$lblCtrlHint.Text = '抓拖：按住扳机 >0.18s 或按住 Alt+Space（免手柄可用！）移动即可整窗拖动；手柄 LB = 瞬时抓窗，RB = 丢进眼镜。'
 $lblCtrlHint.ForeColor = [System.Drawing.Color]::FromArgb(148, 160, 178)
 $lblCtrlHint.Location = New-Object System.Drawing.Point(16, 144)
 $lblCtrlHint.Size = New-Object System.Drawing.Size(760, 18)
 
-$grpCtrl.Controls.AddRange(@($lblPad, $btnCalPad, $lblRaw, $lblCMode, $cmbCtrlMode, $lblTarget, $cmbScreen, $cmbAxisMap, $chkTakeover, $btnThrowWin, $btnWinUsb, $lblCtrlHint))
+$grpCtrl.Controls.AddRange(@($lblPad, $btnLearnTrig, $btnCalPad, $lblRaw, $lblCMode, $cmbCtrlMode, $lblTarget, $cmbScreen, $cmbAxisMap, $chkTakeover, $btnThrowWin, $btnWinUsb, $lblCtrlHint))
 
 # ---- Stream Projection Hot-Switch Panel (IPC UDP 5575) ----
 $grpProj = New-Object System.Windows.Forms.GroupBox
@@ -926,10 +942,16 @@ $cmbAxisMap.Add_SelectedIndexChanged({
 })
 $chkTakeover.Add_CheckedChanged({
     $script:takeoverEnabled = $chkTakeover.Checked
+    [N3DesktopControl]::ResetMouseGuard()
     if (-not $script:takeoverEnabled) { $script:grabbedHwnd = [IntPtr]::Zero }
 })
 $chkReticle.Add_CheckedChanged({
     if (-not $chkReticle.Checked) { $reticle.Hide() }
+})
+$btnLearnTrig.Add_Click({
+    $script:lastLearnNotified = -1
+    $script:inputUnified.Motion3.StartAutoLearnTrigger(4000)
+    Show-HubOsd '请在 4 秒内扣动一次扳机...'
 })
 $btnCalPad.Add_Click({
     $script:inputUnified.Motion3.RecalibrateCenter()
@@ -982,15 +1004,42 @@ $timer.Add_Tick({
     # Global hotkeys
     $ctrl = ([N3Win32]::GetAsyncKeyState(0x11) -band 0x8000) -ne 0
     $alt = ([N3Win32]::GetAsyncKeyState(0x12) -band 0x8000) -ne 0
+    $space = ([N3Win32]::GetAsyncKeyState(0x20) -band 0x8000) -ne 0
     if ($ctrl -and $alt) {
         if (Test-Hk 'HOME' (([N3Win32]::GetAsyncKeyState(0x24) -band 0x8000) -ne 0)) { & $doCenter }
         if (Test-Hk 'P' (([N3Win32]::GetAsyncKeyState(0x50) -band 0x8000) -ne 0)) { & $doAnchorHere }
         if (Test-Hk 'G' (([N3Win32]::GetAsyncKeyState(0x47) -band 0x8000) -ne 0)) { & $doThrowWin }
         if (Test-Hk 'S' (([N3Win32]::GetAsyncKeyState(0x53) -band 0x8000) -ne 0)) {
             $chkTakeover.Checked = -not $chkTakeover.Checked
-            Show-HubOsd ($(if ($chkTakeover.Checked) { '已恢复手柄控屏' } else { '已暂停手柄控屏' }))
+            Show-HubOsd ($(if ($chkTakeover.Checked) { '已开启手柄/头追控鼠' } else { '已关闭手柄/头追控鼠' }))
         }
     } else { $script:hkPrev = @{} }
+
+    # Keyboard grab-and-drag assist: hold Alt+Space to drag ANY window under the physical cursor!
+    $altSpaceNow = ($alt -and $space -and -not $ctrl)
+    if ($altSpaceNow -and -not $script:prevAltSpace) {
+        $ptNow = New-Object N3DesktopControl+POINT
+        if ([N3DesktopControl]::GetCursorPos([ref]$ptNow)) {
+            $exclKb = [IntPtr[]]@($form.Handle, $reticle.Handle, $osd.Handle, $canvas.Handle)
+            $origKb = New-Object N3DesktopControl+RECT
+            $ghKb = [N3DesktopControl]::GrabWindowAtPoint($ptNow.X, $ptNow.Y, $exclKb, [ref]$origKb)
+            if ($ghKb -ne [IntPtr]::Zero) {
+                $script:altSpaceGrabHwnd = $ghKb
+                $script:altSpaceOffsetX = $origKb.Left - $ptNow.X
+                $script:altSpaceOffsetY = $origKb.Top - $ptNow.Y
+                Show-HubOsd 'Alt+Space 已抓住窗口'
+            }
+        }
+    } elseif ($altSpaceNow -and $script:altSpaceGrabHwnd -ne [IntPtr]::Zero) {
+        $ptNow = New-Object N3DesktopControl+POINT
+        if ([N3DesktopControl]::GetCursorPos([ref]$ptNow)) {
+            [void][N3DesktopControl]::DragGrabbedWindow($script:altSpaceGrabHwnd, $ptNow.X + $script:altSpaceOffsetX, $ptNow.Y + $script:altSpaceOffsetY)
+        }
+    } elseif (-not $altSpaceNow -and $script:prevAltSpace -and $script:altSpaceGrabHwnd -ne [IntPtr]::Zero) {
+        $script:altSpaceGrabHwnd = [IntPtr]::Zero
+        Show-HubOsd '已放置窗口'
+    }
+    $script:prevAltSpace = $altSpaceNow
 
     # 1. Sample head pose
     $rawY = 0.0; $rawP = 0.0; $rawR = 0.0
@@ -1028,8 +1077,15 @@ $timer.Add_Tick({
 
     if ($modeEdge) { $cmbCtrlMode.SelectedIndex = ($cmbCtrlMode.SelectedIndex + 1) % 5 }
     if ($lockEdge) { & $doCenter }
-    if ($aux1Edge) { & $doThrowWin }
-    if ($aux2Edge) { Send-StreamIpc 'PRIVACY:toggle' }
+    if ($aux2Edge) { & $doThrowWin }
+
+    # Notify when auto-learn trigger finishes
+    $learned = $script:inputUnified.Motion3.LastLearnedTriggerAxis
+    if ($learned -ge 0 -and -not $script:inputUnified.Motion3.IsLearningTrigger -and $learned -ne $script:lastLearnNotified) {
+        $script:lastLearnNotified = $learned
+        $cmbAxisMap.SelectedIndex = switch ($learned) { 2 { 0 } 1 { 1 } default { 2 } }
+        Show-HubOsd "已自动锁定扳机轴：A$learned"
+    }
 
     # 3. Execute Desktop Control
     $tr = Get-TargetRect $cmbScreen.SelectedIndex
@@ -1051,18 +1107,15 @@ $timer.Add_Tick({
         } elseif ($ps.Connected -or $script:controlMode -in @(0, 2)) {
             # Compute target cursor coordinate
             if ($script:controlMode -eq 0) {
-                # Gaze aiming (+ optional gentle stick nudge)
                 $gx = $tr.Left + $tw * 0.5 + ($script:smYaw / 38.0) * ($tw * 0.5)
                 $gy = $tr.Top  + $th * 0.5 - ($script:smPitch / 26.0) * ($th * 0.5)
                 $script:curX = [Math]::Max($tr.Left, [Math]::Min($tr.Right - 1, $gx))
                 $script:curY = [Math]::Max($tr.Top,  [Math]::Min($tr.Bottom - 1, $gy))
             } elseif ($script:controlMode -eq 1) {
-                # Stick Air Mouse
                 $speed = 18.0
                 $script:curX = [Math]::Max($tr.Left, [Math]::Min($tr.Right - 1, $script:curX + $ps.StickX * $speed))
                 $script:curY = [Math]::Max($tr.Top,  [Math]::Min($tr.Bottom - 1, $script:curY + $ps.StickY * $speed))
             } elseif ($script:controlMode -eq 2) {
-                # Hybrid: head gaze base + persistent stick trim
                 $script:trimYaw = [Math]::Max(-40, [Math]::Min(40, $script:trimYaw + $ps.StickX * 0.6))
                 $script:trimPitch = [Math]::Max(-28, [Math]::Min(28, $script:trimPitch - $ps.StickY * 0.5))
                 $gx = $tr.Left + $tw * 0.5 + (($script:smYaw + $script:trimYaw) / 38.0) * ($tw * 0.5)
@@ -1074,23 +1127,36 @@ $timer.Add_Tick({
             $ix = [int][Math]::Round($script:curX)
             $iy = [int][Math]::Round($script:curY)
 
-            if ($ps.Connected -and ($script:headClient.Connected -or $script:useSim -or $script:controlMode -eq 1)) {
-                [N3DesktopControl]::MoveCursorInRect($ix, $iy, $tr)
+            $moved = $false
+            if ($ps.Connected -and (($script:headClient -and $script:headClient.Connected) -or $script:useSim -or $script:controlMode -eq 1)) {
+                $moved = [N3DesktopControl]::MoveCursorSafe($ix, $iy, $tr)
             }
             if ($chkReticle.Checked) {
                 $reticle.Location = New-Object System.Drawing.Point([int]($ix - 14), [int]($iy - 14))
                 if (-not $reticle.Visible) { $reticle.Show() }
             }
 
-            # Trigger click vs hold-to-grab-and-drag ANY window (no title-bar aiming needed!)
+            # Instant 0ms grab with LB (BtnAux1) on XInput/WinMM
+            if ($aux1Edge -and $script:grabbedHwnd -eq [IntPtr]::Zero) {
+                $origR = New-Object N3DesktopControl+RECT
+                $gh = [N3DesktopControl]::GrabWindowAtPoint($ix, $iy, $excl, [ref]$origR)
+                if ($gh -ne [IntPtr]::Zero) {
+                    $script:grabbedHwnd = $gh
+                    $script:grabWinOffsetX = $origR.Left - $ix
+                    $script:grabWinOffsetY = $origR.Top - $iy
+                    Show-HubOsd 'LB 已抓住窗口'
+                }
+            } elseif (-not $ps.BtnAux1 -and $script:prevBtnAux1 -and $script:grabbedHwnd -ne [IntPtr]::Zero -and -not $ps.BtnPrimary) {
+                $script:grabbedHwnd = [IntPtr]::Zero
+                Show-HubOsd '已放置窗口'
+            }
+
+            # Trigger click vs hold-to-grab-and-drag ANY window (modes 0, 1, 2)
             if ($priEdge) {
                 $script:priDownTime = Get-Date
-                if ($script:controlMode -eq 1) {
-                    [N3DesktopControl]::MouseLeftDown()
-                }
             } elseif ($ps.BtnPrimary) {
                 $heldMs = ((Get-Date) - $script:priDownTime).TotalMilliseconds
-                if ($script:controlMode -in @(0, 2) -and $heldMs -ge 180 -and $script:grabbedHwnd -eq [IntPtr]::Zero) {
+                if ($heldMs -ge 180 -and $script:grabbedHwnd -eq [IntPtr]::Zero) {
                     $origR = New-Object N3DesktopControl+RECT
                     $gh = [N3DesktopControl]::GrabWindowAtPoint($ix, $iy, $excl, [ref]$origR)
                     if ($gh -ne [IntPtr]::Zero) {
@@ -1100,20 +1166,16 @@ $timer.Add_Tick({
                         Show-HubOsd '已抓住窗口 — 移动并松手放置'
                     }
                 }
-                if ($script:grabbedHwnd -ne [IntPtr]::Zero) {
+                if ($script:grabbedHwnd -ne [IntPtr]::Zero -and $moved) {
                     [void][N3DesktopControl]::DragGrabbedWindow($script:grabbedHwnd, $ix + $script:grabWinOffsetX, $iy + $script:grabWinOffsetY)
                 }
             } elseif ($priRel) {
                 $heldMs = ((Get-Date) - $script:priDownTime).TotalMilliseconds
-                if ($script:controlMode -eq 1) {
-                    [N3DesktopControl]::MouseLeftUp()
-                } else {
-                    if ($script:grabbedHwnd -ne [IntPtr]::Zero) {
-                        $script:grabbedHwnd = [IntPtr]::Zero
-                        Show-HubOsd '已放置窗口'
-                    } elseif ($heldMs -lt 180) {
-                        [N3DesktopControl]::MouseLeftClick()
-                    }
+                if ($script:grabbedHwnd -ne [IntPtr]::Zero) {
+                    $script:grabbedHwnd = [IntPtr]::Zero
+                    Show-HubOsd '已放置窗口'
+                } elseif ($heldMs -lt 180) {
+                    [N3DesktopControl]::MouseLeftClick()
                 }
             }
 
@@ -1145,11 +1207,12 @@ $timer.Add_Tick({
         }
 
         if ($ps.Connected) {
+            $yieldStr = if ([N3DesktopControl]::IsYieldingToPhysicalMouse()) { ' [实体鼠标优先让位中]' } elseif ($script:inputUnified.Motion3.IsLearningTrigger) { ' [请扣动一次扳机...]' } else { '' }
             $batStr = if ($ps.BatteryPct -ge 0) { " | 电量 $($ps.BatteryPct)%" } else { '' }
-            $lblPad.Text = "已连接：$($ps.SourceName)$batStr  |  摇杆: ({0:+0.00;-0.00}, {1:+0.00;-0.00})  |  扳机: {2:P0}" -f $ps.StickX, $ps.StickY, $ps.Trigger
-            $lblPad.ForeColor = [System.Drawing.Color]::FromArgb(76, 195, 138)
+            $lblPad.Text = "已连接：$($ps.SourceName)$batStr$yieldStr  |  摇杆: ({0:+0.00;-0.00}, {1:+0.00;-0.00})  |  扳机: {2:P0}" -f $ps.StickX, $ps.StickY, $ps.Trigger
+            $lblPad.ForeColor = if ([N3DesktopControl]::IsYieldingToPhysicalMouse()) { [System.Drawing.Color]::FromArgb(245, 185, 70) } else { [System.Drawing.Color]::FromArgb(76, 195, 138) }
             $pushStr = if ($ps.LastPushSummary) { $ps.LastPushSummary } else { '无' }
-            $lblRaw.Text = "RAW: A0=$($ps.RawAxis0)  A1=$($ps.RawAxis1)  A2=$($ps.RawAxis2)  |  $("{0:F1}" -f $ps.SampleHz) Hz  |  附加帧: $pushStr"
+            $lblRaw.Text = "RAW: A0=$($ps.RawAxis0)($('{0:+0;-0;0}' -f $ps.Delta0))  A1=$($ps.RawAxis1)($('{0:+0;-0;0}' -f $ps.Delta1))  A2=$($ps.RawAxis2)($('{0:+0;-0;0}' -f $ps.Delta2))  |  $('{0:F1}' -f $ps.SampleHz) Hz  |  附加: $pushStr"
         } else {
             $lblPad.Text = $ps.StatusText
             $lblPad.ForeColor = [System.Drawing.Color]::FromArgb(200, 170, 110)

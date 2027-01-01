@@ -153,6 +153,12 @@ public sealed class N3ControllerState {
     public int RawAxis0;
     public int RawAxis1;
     public int RawAxis2;
+    public int Center0;
+    public int Center1;
+    public int Center2;
+    public int Delta0;
+    public int Delta1;
+    public int Delta2;
     public int BatteryPct = -1;
     public double SampleHz;
     public string LastPushSummary = "";
@@ -188,22 +194,45 @@ public sealed class N3Motion3Client : IDisposable {
     int _calSamples;
     long _sum0, _sum1, _sum2;
     int _center0 = 1633, _center1 = 1603, _center2 = 1497;
-    int _span0 = 550, _span1 = 550, _span2 = 550;
+    int _span0 = 260, _span1 = 260, _span2 = 260;
 
-    // Axis role mapping: 0=A0/A1/A2(Trig), 1=A1/A0/A2(Trig), 2=A0/A2/A1(Trig)
+    // Auto-learn trigger axis state
+    volatile bool _learningTrigger;
+    long _learnEndTick;
+    int _learnBestAxis = -1;
+    int _learnBestDelta;
+    volatile int _lastLearnedAxis = -1;
+
+    // Axis role mapping: 0=A0=X,A1=Y,A2=Trig | 1=A0=X,A2=Y,A1=Trig | 2=A1=X,A2=Y,A0=Trig
     public int AxisMapMode { get; set; }
     public double TriggerClickThreshold { get; set; }
     public double Deadzone { get; set; }
+    public bool IsLearningTrigger { get { return _learningTrigger; } }
+    public int LastLearnedTriggerAxis { get { return _lastLearnedAxis; } }
 
     public N3Motion3Client(string libusbDllPath) {
         _dllPath = libusbDllPath;
-        TriggerClickThreshold = 0.35;
-        Deadzone = 0.08;
+        TriggerClickThreshold = 0.22;
+        Deadzone = 0.06;
         AxisMapMode = 0;
     }
 
     public void RecalibrateCenter() {
         _recalibrate = true;
+    }
+
+    public void StartAutoLearnTrigger(int durationMs) {
+        _learnBestAxis = -1;
+        _learnBestDelta = 0;
+        _lastLearnedAxis = -1;
+        _learnEndTick = Environment.TickCount + Math.Max(1000, durationMs);
+        _learningTrigger = true;
+    }
+
+    public void SetTriggerAxis(int axisIdx) {
+        if (axisIdx == 2) AxisMapMode = 0;
+        else if (axisIdx == 1) AxisMapMode = 1;
+        else if (axisIdx == 0) AxisMapMode = 2;
     }
 
     public void Start() {
@@ -244,6 +273,12 @@ public sealed class N3Motion3Client : IDisposable {
                 RawAxis0 = _state.RawAxis0,
                 RawAxis1 = _state.RawAxis1,
                 RawAxis2 = _state.RawAxis2,
+                Center0 = _state.Center0,
+                Center1 = _state.Center1,
+                Center2 = _state.Center2,
+                Delta0 = _state.Delta0,
+                Delta1 = _state.Delta1,
+                Delta2 = _state.Delta2,
                 BatteryPct = _state.BatteryPct,
                 SampleHz = _state.SampleHz,
                 LastPushSummary = _state.LastPushSummary
@@ -359,6 +394,13 @@ public sealed class N3Motion3Client : IDisposable {
                                         int a1 = f.Payload[3] | (f.Payload[4] << 8);
                                         int a2 = f.Payload[5] | (f.Payload[6] << 8);
 
+                                        int d0 = a0 - _center0;
+                                        int d1 = a1 - _center1;
+                                        int d2 = a2 - _center2;
+                                        int ad0 = Math.Abs(d0);
+                                        int ad1 = Math.Abs(d1);
+                                        int ad2 = Math.Abs(d2);
+
                                         if (!_calDone) {
                                             _sum0 += a0; _sum1 += a1; _sum2 += a2;
                                             _calSamples++;
@@ -369,23 +411,37 @@ public sealed class N3Motion3Client : IDisposable {
                                                 _calDone = true;
                                             }
                                         } else {
-                                            int d0 = Math.Abs(a0 - _center0);
-                                            int d1 = Math.Abs(a1 - _center1);
-                                            int d2 = Math.Abs(a2 - _center2);
-                                            if (d0 > _span0 && d0 < 2500) _span0 = d0;
-                                            if (d1 > _span1 && d1 < 2500) _span1 = d1;
-                                            if (d2 > _span2 && d2 < 2500) _span2 = d2;
+                                            if (ad0 > _span0 && ad0 < 2500) _span0 = ad0;
+                                            if (ad1 > _span1 && ad1 < 2500) _span1 = ad1;
+                                            if (ad2 > _span2 && ad2 < 2500) _span2 = ad2;
+
+                                            if (_learningTrigger) {
+                                                if (ad0 > 60 && ad0 > _learnBestDelta) { _learnBestDelta = ad0; _learnBestAxis = 0; }
+                                                if (ad1 > 60 && ad1 > _learnBestDelta) { _learnBestDelta = ad1; _learnBestAxis = 1; }
+                                                if (ad2 > 60 && ad2 > _learnBestDelta) { _learnBestDelta = ad2; _learnBestAxis = 2; }
+                                                if (_learnBestAxis >= 0 && _learnBestDelta >= 120) {
+                                                    SetTriggerAxis(_learnBestAxis);
+                                                    _lastLearnedAxis = _learnBestAxis;
+                                                    _learningTrigger = false;
+                                                } else if (Environment.TickCount - _learnEndTick >= 0) {
+                                                    if (_learnBestAxis >= 0) {
+                                                        SetTriggerAxis(_learnBestAxis);
+                                                        _lastLearnedAxis = _learnBestAxis;
+                                                    }
+                                                    _learningTrigger = false;
+                                                }
+                                            }
                                         }
 
                                         double sx, sy, trig;
                                         if (AxisMapMode == 1) {
-                                            sx = NormSigned(a1, _center1, _span1, Deadzone);
-                                            sy = NormSigned(a0, _center0, _span0, Deadzone);
-                                            trig = NormTrigger(a2, _center2, _span2, Deadzone);
-                                        } else if (AxisMapMode == 2) {
                                             sx = NormSigned(a0, _center0, _span0, Deadzone);
                                             sy = NormSigned(a2, _center2, _span2, Deadzone);
                                             trig = NormTrigger(a1, _center1, _span1, Deadzone);
+                                        } else if (AxisMapMode == 2) {
+                                            sx = NormSigned(a1, _center1, _span1, Deadzone);
+                                            sy = NormSigned(a2, _center2, _span2, Deadzone);
+                                            trig = NormTrigger(a0, _center0, _span0, Deadzone);
                                         } else {
                                             sx = NormSigned(a0, _center0, _span0, Deadzone);
                                             sy = NormSigned(a1, _center1, _span1, Deadzone);
@@ -396,6 +452,12 @@ public sealed class N3Motion3Client : IDisposable {
                                             _state.RawAxis0 = a0;
                                             _state.RawAxis1 = a1;
                                             _state.RawAxis2 = a2;
+                                            _state.Center0 = _center0;
+                                            _state.Center1 = _center1;
+                                            _state.Center2 = _center2;
+                                            _state.Delta0 = d0;
+                                            _state.Delta1 = d1;
+                                            _state.Delta2 = d2;
                                             _state.StickX = sx;
                                             _state.StickY = sy;
                                             _state.Trigger = trig;
@@ -490,6 +552,8 @@ public sealed class N3InputUnified : IDisposable {
                     ushort b = xs.Gamepad.wButtons;
                     int wheel = ((b & 0x0001) != 0 ? 1 : 0) - ((b & 0x0002) != 0 ? 1 : 0);
                     double rt = xs.Gamepad.bRightTrigger / 255.0;
+                    double ry = -NormShort(xs.Gamepad.sThumbRY, 0.25);
+                    if (wheel == 0 && Math.Abs(ry) > 0.35) wheel = ry > 0 ? 1 : -1;
                     return new N3ControllerState {
                         Connected = true,
                         SourceName = "XInput 手柄 #" + i,
@@ -500,12 +564,12 @@ public sealed class N3InputUnified : IDisposable {
                         RightY = -NormShort(xs.Gamepad.sThumbRY, 0.12),
                         Trigger = rt,
                         WheelDelta = wheel,
-                        BtnPrimary = (b & 0x1000) != 0 || rt > 0.5, // A or RT
+                        BtnPrimary = (b & 0x1000) != 0 || rt > 0.35, // A or RT
                         BtnSecondary = (b & 0x2000) != 0,            // B
                         BtnMode = (b & 0x4000) != 0,                 // X
                         BtnLock = (b & 0x8000) != 0,                 // Y
-                        BtnAux1 = (b & 0x0100) != 0,                 // LB
-                        BtnAux2 = (b & 0x0200) != 0                  // RB
+                        BtnAux1 = (b & 0x0100) != 0,                 // LB (instant grab)
+                        BtnAux2 = (b & 0x0200) != 0                  // RB (throw window)
                     };
                 }
             }
@@ -620,10 +684,45 @@ public static class N3DesktopControl {
         SetWindowLong(hWnd, GWL_EXSTYLE, ex | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW);
     }
 
+    static int _lastScriptX;
+    static int _lastScriptY;
+    static bool _hasLastScript;
+    static int _yieldUntilTick;
+
+    public static void ResetMouseGuard() {
+        _hasLastScript = false;
+        _yieldUntilTick = 0;
+    }
+
+    public static bool IsYieldingToPhysicalMouse() {
+        return unchecked(_yieldUntilTick - Environment.TickCount) > 0;
+    }
+
     public static void MoveCursorInRect(int x, int y, RECT bounds) {
         int cx = Math.Max(bounds.Left, Math.Min(bounds.Right - 1, x));
         int cy = Math.Max(bounds.Top, Math.Min(bounds.Bottom - 1, y));
         SetCursorPos(cx, cy);
+        _lastScriptX = cx;
+        _lastScriptY = cy;
+        _hasLastScript = true;
+    }
+
+    // Yields for 2500ms automatically whenever the user moves their physical mouse/touchpad.
+    public static bool MoveCursorSafe(int x, int y, RECT bounds) {
+        int now = Environment.TickCount;
+        if (unchecked(_yieldUntilTick - now) > 0) {
+            return false;
+        }
+        POINT cur;
+        if (GetCursorPos(out cur) && _hasLastScript) {
+            if (Math.Abs(cur.X - _lastScriptX) > 12 || Math.Abs(cur.Y - _lastScriptY) > 12) {
+                _yieldUntilTick = unchecked(now + 2500);
+                _hasLastScript = false;
+                return false;
+            }
+        }
+        MoveCursorInRect(x, y, bounds);
+        return true;
     }
 
     static void SendMouseFlag(uint flags, uint mouseData) {
