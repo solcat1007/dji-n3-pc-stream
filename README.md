@@ -89,8 +89,9 @@
    - **搭配大疆飞行手柄（RC-N3 / RC Motion 3）说明**：大疆遥控器/穿越摇杆默认不向 Windows 暴露标准 HID 游戏手柄接口，需先通过 [ViGEmBus](https://github.com/nefarius/ViGEmBus) + [DJI-RC-Emulator](https://github.com/deviverr/DJI-RC-Emulator) 映射为虚拟 Xbox 手柄后，本小组件即可自动识别并联动！
 
 > **关于固件与 `n3_head_rx` 实机说明**：
-> - 本仓库不打包第三方二进制。如需启用 N3 实时陀螺仪（TCP `5573`），可运行 [`scripts/Get-N3-HeadRx.ps1`](scripts/Get-N3-HeadRx.ps1) 从 OpenN3Display 上游下载并自动 SHA-256 校验 `n3_head_rx` 至 `$OpenN3Dir\bin\n3_head_rx`。
-> - 上游 `n3_head_rx` 已在固件 `01.00.0900` 实测 100 Hz 实时输出；更高版本固件（如 `01.00.13.00`）尚未经实机验证。小组件自身（四元数解算、`N3HT` 解码、投影符号、OpenTrack UDP `4242` 发包、手柄初始化）均已通过 `-SelfTest` 自测验证。
+> - 本仓库不打包第三方二进制。如需启用 N3 实时陀螺仪（TCP `5573`），可运行 [`scripts/Get-N3-HeadRx.ps1`](scripts/Get-N3-HeadRx.ps1) 从 OpenN3Display 上游下载并自动 SHA-256 校验 `n3_head_rx` 至 `$OpenN3Dir\bin\n3_head_rx`；此后启动 `N3-HeadTrack-Hub.ps1` 会自动推送、配置 SELinux 标签并安全启停。
+> - **已实机验证**：在 DJI Goggles N3 **`01.00.13.00`** 上实测 `n3_head_rx` 返回 `start: exit 0, answer 00`，稳定输出 **~94–100 Hz** 真实四元数姿态（4.5 秒收包 425 帧 / 内部 450 条消息、`0 ignored`、`0 dropped`），退出后 `head_stop` 干净停流（`NO_HEAD_ON`）。
+> - **`ultra` 低延迟实机验证**：在 N3 **`01.00.13.00`** 上实测 `dxgi-nvenc` + `nframes=6` + `max-queued=2` + `noHud` + `idrRefresh=0s`，`send_ms` 降至 **`0.09–0.18 ms`**，`err=0 / drop=0 / skip=0`。
 
 ---
 

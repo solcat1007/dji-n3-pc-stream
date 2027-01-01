@@ -394,13 +394,61 @@ $script:dragPitch0 = 0.0
 $script:autoDemo = $false
 $script:demoT = 0.0
 
-# Optional helper: try connecting to N3 head_rx if not in -Simulate mode
+$script:headDeployedSerial = ''
+$script:adbExe = Join-Path $OpenN3Dir 'bin\adb.exe'
+$script:localHeadRx = Join-Path $OpenN3Dir 'bin\n3_head_rx'
+$script:remoteHeadDir = '/data/local/tmp/odji'
+$script:remoteHeadRx = '/data/local/tmp/odji/n3_head_rx'
+$script:expectedHeadSha = '0a8f1ee41c90d907a89104cd344732b89899f0376a4713257ef5e08360bfe445'
+
+function Ensure-N3HeadRxRunning {
+    if (-not (Test-Path -LiteralPath $script:adbExe) -or -not (Test-Path -LiteralPath $script:localHeadRx)) {
+        return $null
+    }
+    try {
+        $dev = Find-N3Device -AdbExe $script:adbExe
+        $ser = $dev.Serial
+        $localSha = (Get-FileHash -LiteralPath $script:localHeadRx -Algorithm SHA256).Hash.ToLower()
+        if ($localSha -ne $script:expectedHeadSha) { return $null }
+
+        [void](Invoke-AdbRaw $script:adbExe @('-s', $ser, 'shell', "mkdir -p $($script:remoteHeadDir) && rm -f $($script:remoteHeadDir)/head_stop && chcon -h u:object_r:system_data_file:s0 /data/local/tmp $($script:remoteHeadDir)"))
+        $remSha = (Invoke-AdbRaw $script:adbExe @('-s', $ser, 'shell', "sha256sum $($script:remoteHeadRx) 2>/dev/null | cut -d' ' -f1")).Output.Trim().ToLower()
+        if ($remSha -ne $script:expectedHeadSha) {
+            [void](Invoke-AdbRaw $script:adbExe @('-s', $ser, 'push', $script:localHeadRx, $script:remoteHeadRx))
+        }
+        [void](Invoke-AdbRaw $script:adbExe @('-s', $ser, 'shell', "chmod 755 $($script:remoteHeadRx) && chcon -h u:object_r:system_data_file:s0 $($script:remoteHeadRx)"))
+        $running = (Invoke-AdbRaw $script:adbExe @('-s', $ser, 'shell', 'pgrep -x n3_head_rx 2>/dev/null')).Output.Trim()
+        if (-not $running) {
+            [void](Invoke-AdbRaw $script:adbExe @('-s', $ser, 'shell', "nohup $($script:remoteHeadRx) > $($script:remoteHeadDir)/head_rx.stdout 2>&1 </dev/null &"))
+            Start-Sleep -Milliseconds 600
+        }
+        $script:headDeployedSerial = $ser
+        return $ser
+    } catch {
+        return $null
+    }
+}
+
+function Stop-N3HeadRxGraceful {
+    if ($script:headDeployedSerial -and (Test-Path -LiteralPath $script:adbExe)) {
+        try {
+            [void](Invoke-AdbRaw $script:adbExe @('-s', $script:headDeployedSerial, 'shell', "touch $($script:remoteHeadDir)/head_stop"))
+        } catch {}
+        $script:headDeployedSerial = ''
+    }
+}
+
+# Optional helper: auto-deploy n3_head_rx and connect live if not in -Simulate mode
 function Try-ConnectLiveHead {
     if ($script:headClient) { $script:headClient.Dispose(); $script:headClient = $null }
+    $ser = Ensure-N3HeadRxRunning
     $targetHost = $GogglesHost
     & ping.exe -n 1 -w 350 $GogglesHost >$null 2>&1
     if ($LASTEXITCODE -ne 0) {
         $targetHost = '127.0.0.1'
+        if ($ser) {
+            [void](Invoke-AdbRaw $script:adbExe @('-s', $ser, 'forward', "tcp:$HeadPort", "tcp:$HeadPort"))
+        }
     }
     $script:headClient = New-Object N3HeadClient($targetHost, $HeadPort)
     $script:headClient.Start()
@@ -760,6 +808,7 @@ $btnLive.Add_Click({
 $btnSim.Add_Click({
     $script:useSim = $true
     if ($script:headClient) { $script:headClient.Dispose(); $script:headClient = $null }
+    Stop-N3HeadRxGraceful
 })
 $btnCenter.Add_Click($doCenter)
 $btnDemo.Add_Click({
@@ -936,6 +985,7 @@ $timer.Start()
 $form.Add_FormClosed({
     $timer.Stop()
     if ($script:headClient) { $script:headClient.Dispose() }
+    Stop-N3HeadRxGraceful
     if ($script:udpClient) { $script:udpClient.Close() }
     $canvas.Dispose()
 })
