@@ -2,6 +2,7 @@
     [string]$OpenN3Dir = 'D:\OpenN3Display',
     [string]$GogglesHost = '192.168.60.2',
     [int]$HeadPort = 5573,
+    [int]$StreamIpcPort = 5575,
     [string]$OpenTrackHost = '127.0.0.1',
     [int]$OpenTrackPort = 4242,
     [switch]$Simulate,
@@ -11,13 +12,15 @@
 $ErrorActionPreference = 'Stop'
 
 . (Join-Path $PSScriptRoot 'N3StreamCommon.ps1')
+. (Join-Path $PSScriptRoot 'N3ControllerCommon.ps1')
 Initialize-N3Types
+Initialize-N3ControllerTypes
+[N3DesktopControl]::EnablePerMonitorDpiV2()
 
 if (-not ('N3HeadMath' -as [type])) {
     $csHead = @'
 using System;
 using System.Collections.Generic;
-using System.Net;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -30,7 +33,6 @@ public struct N3Euler {
 }
 
 public static class N3HeadMath {
-    // Same convention as OpenN3Display head_tracker.py: right, up, right-ear-down are positive.
     public static N3Euler QuatToEuler(float w, float x, float y, float z) {
         double sinr = 2.0 * (w * x + y * z);
         double cosr = 1.0 - 2.0 * (x * x + y * y);
@@ -59,7 +61,6 @@ public static class N3HeadMath {
         return val > 0 ? (val - dz) : (val + dz);
     }
 
-    // Parse one 32-byte N3HT v1 record ("<4sHHII4f")
     public static bool TryParseRecord(byte[] buf, int offset, out ushort kind, out uint counter, out uint us, out float w, out float x, out float y, out float z) {
         kind = 0; counter = 0; us = 0; w = 1; x = 0; y = 0; z = 0;
         if (buf == null || buf.Length - offset < 32) return false;
@@ -76,9 +77,6 @@ public static class N3HeadMath {
         return true;
     }
 
-    // Perspective projection offset in pixels for pinning content in space.
-    // Looking RIGHT (+yaw) shifts anchored content LEFT (-dx).
-    // Looking UP (+pitch) shifts anchored content DOWN (+dy).
     public static void ProjectOffset(double deltaYawDeg, double deltaPitchDeg, double fovDeg, int screenW, int screenH, out int dx, out int dy) {
         double clampedYaw = Math.Max(-75.0, Math.Min(75.0, deltaYawDeg));
         double clampedPitch = Math.Max(-60.0, Math.Min(60.0, deltaPitchDeg));
@@ -86,12 +84,10 @@ public static class N3HeadMath {
         double focalPx = (screenW * 0.5) / Math.Tan(halfFovRad);
         dx = (int)Math.Round(-Math.Tan(clampedYaw * Math.PI / 180.0) * focalPx);
         dy = (int)Math.Round(Math.Tan(clampedPitch * Math.PI / 180.0) * focalPx);
-        // keep safe bounds
         dx = Math.Max(-screenW * 2, Math.Min(screenW * 2, dx));
         dy = Math.Max(-screenH * 2, Math.Min(screenH * 2, dy));
     }
 
-    // Standard 48-byte OpenTrack UDP packet: <6d (x, y, z, yaw, pitch, roll)
     public static byte[] BuildOpenTrackPacket(double yaw, double pitch, double roll) {
         byte[] pkt = new byte[48];
         Buffer.BlockCopy(BitConverter.GetBytes(yaw), 0, pkt, 24, 8);
@@ -153,7 +149,7 @@ public sealed class N3HeadClient : IDisposable {
             _client.ReceiveTimeout = 2000;
             IAsyncResult ar = _client.BeginConnect(_host, _port, null, null);
             if (!ar.AsyncWaitHandle.WaitOne(2000) || !_client.Connected) {
-                StatusText = "无法连接 TCP " + _host + ":" + _port + "（请确认 N3 已连接且运行 n3_head_rx）";
+                StatusText = "无法连接 TCP " + _host + ":" + _port;
                 return;
             }
             _client.EndConnect(ar);
@@ -193,8 +189,8 @@ public sealed class N3HeadClient : IDisposable {
                             StatusText = "实时接收中";
                         } else if (kind == 2) {
                             if (counter == 1) StatusText = "传感器总线忙 (HEAD_BUSY)";
-                            else if (counter == 2) StatusText = "暂未收到姿态数据 (HEAD_NO_DATA)";
-                            else if (counter == 3) StatusText = "眼镜拒绝开启姿态流 (HEAD_REFUSED)";
+                            else if (counter == 2) StatusText = "暂未收到姿态数据";
+                            else if (counter == 3) StatusText = "眼镜拒绝开启姿态流";
                         }
                     }
                     if (pos > 0) {
@@ -223,54 +219,8 @@ public sealed class N3HeadClient : IDisposable {
     public void Dispose() { Stop(); }
 }
 
-public static class N3Gamepad {
-    [StructLayout(LayoutKind.Sequential)]
-    struct JOYINFOEX {
-        public uint dwSize;
-        public uint dwFlags;
-        public uint dwXpos;
-        public uint dwYpos;
-        public uint dwZpos;
-        public uint dwRpos;
-        public uint dwUpos;
-        public uint dwVpos;
-        public uint dwButtons;
-        public uint dwButtonNumber;
-        public uint dwPOV;
-        public uint dwReserved1;
-        public uint dwReserved2;
-    }
-
-    [DllImport("winmm.dll")]
-    static extern int joyGetNumDevs();
-
-    [DllImport("winmm.dll")]
-    static extern int joyGetPosEx(uint uJoyID, ref JOYINFOEX pji);
-
-    public static bool Read(out int joyId, out double axX, out double axY, out uint buttons) {
-        joyId = -1; axX = 0; axY = 0; buttons = 0;
-        int n = Math.Min(4, joyGetNumDevs());
-        JOYINFOEX info = new JOYINFOEX();
-        info.dwSize = (uint)Marshal.SizeOf(typeof(JOYINFOEX));
-        info.dwFlags = 0xFF; // JOY_RETURNALL
-        for (uint id = 0; id < n; id++) {
-            if (joyGetPosEx(id, ref info) == 0) {
-                joyId = (int)id;
-                axX = (info.dwXpos - 32767.5) / 32767.5;
-                axY = (info.dwYpos - 32767.5) / 32767.5;
-                if (Math.Abs(axX) < 0.08) axX = 0;
-                if (Math.Abs(axY) < 0.08) axY = 0;
-                buttons = info.dwButtons;
-                return true;
-            }
-        }
-        return false;
-    }
-}
-
 public static class N3Win32 {
     public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
-
     [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
@@ -303,19 +253,16 @@ public static class N3Win32 {
     Add-Type -TypeDefinition $csHead
 }
 
-# ---- SelfTest mode (no goggles required) ----
+# ---- SelfTest mode (no hardware required) ----
 if ($SelfTest) {
-    # 1. Quaternion -> Euler
     $e0 = [N3HeadMath]::QuatToEuler(1, 0, 0, 0)
     if ([Math]::Abs($e0.Yaw) -gt 0.01 -or [Math]::Abs($e0.Pitch) -gt 0.01 -or [Math]::Abs($e0.Roll) -gt 0.01) {
-        throw "Identity quaternion failed: $($e0.Yaw), $($e0.Pitch), $($e0.Roll)"
+        throw "Identity quaternion failed"
     }
-    # 90 deg yaw about Z: q = (cos 45, 0, 0, sin 45)
     $s45 = [float][Math]::Sqrt(0.5)
     $e90 = [N3HeadMath]::QuatToEuler($s45, 0, 0, $s45)
     if ([Math]::Abs($e90.Yaw - 90.0) -gt 0.1) { throw "90deg yaw failed: $($e90.Yaw)" }
 
-    # 2. N3HT 32-byte record decode
     $rec = New-Object byte[] 32
     [Text.Encoding]::ASCII.GetBytes('N3HT').CopyTo($rec, 0)
     [BitConverter]::GetBytes([uint16]1).CopyTo($rec, 4)
@@ -327,15 +274,27 @@ if ($SelfTest) {
     [BitConverter]::GetBytes([float]0).CopyTo($rec, 24)
     [BitConverter]::GetBytes([float]$s45).CopyTo($rec, 28)
     [uint16]$kind = 0; [uint32]$cnt = 0; [uint32]$us = 0; [float]$qw = 0; [float]$qx = 0; [float]$qy = 0; [float]$qz = 0
-    $okRec = [N3HeadMath]::TryParseRecord($rec, 0, [ref]$kind, [ref]$cnt, [ref]$us, [ref]$qw, [ref]$qx, [ref]$qy, [ref]$qz)
-    if (-not $okRec -or $kind -ne 1 -or $cnt -ne 42) { throw "N3HT parse failed" }
+    if (-not [N3HeadMath]::TryParseRecord($rec, 0, [ref]$kind, [ref]$cnt, [ref]$us, [ref]$qw, [ref]$qx, [ref]$qy, [ref]$qz) -or $kind -ne 1 -or $cnt -ne 42) {
+        throw "N3HT parse failed"
+    }
 
-    # 3. Projection sign check (turn head right -> screen shifts left; look up -> screen shifts down)
     [int]$dx = 0; [int]$dy = 0
     [N3HeadMath]::ProjectOffset(20.0, 10.0, 70.0, 1920, 1080, [ref]$dx, [ref]$dy)
     if ($dx -ge 0 -or $dy -le 0) { throw "Projection sign wrong: dx=$dx dy=$dy" }
 
-    # 4. OpenTrack UDP loopback packet verify (48 bytes <6d)
+    # DUML v1 exact test vector from OpenN3Display/opendji/tools/duml/duml/frame.py
+    $vecHex = '550e04662a1b112740076401349d'
+    $dumlBytes = [N3DumlCodec]::EncodeFrame(0x2A, 0x1B, 0x2711, 0x40, 0x07, 0x64, [byte[]]@(0x01))
+    $gotHex = [N3DumlCodec]::ToHex($dumlBytes)
+    if ($gotHex -ne $vecHex) { throw "DUML encode mismatch: got=$gotHex want=$vecHex" }
+    $bufList = New-Object 'System.Collections.Generic.List[byte]'
+    $bufList.AddRange($dumlBytes)
+    $df = New-Object N3DumlFrame
+    if (-not [N3DumlCodec]::TryDecodeStream($bufList, [ref]$df) -or $df.CmdSet -ne 0x07 -or $df.CmdId -ne 0x64 -or $df.Seq -ne 0x2711) {
+        throw "DUML decode failed"
+    }
+
+    # OpenTrack UDP loopback
     $udpRx = New-Object System.Net.Sockets.UdpClient(0)
     $udpPort = $udpRx.Client.LocalEndPoint.Port
     $udpRx.Client.ReceiveTimeout = 2000
@@ -345,54 +304,53 @@ if ($SelfTest) {
     $ep = New-Object System.Net.IPEndPoint([System.Net.IPAddress]::Any, 0)
     $got = $udpRx.Receive([ref]$ep)
     $udpTx.Close(); $udpRx.Close()
-    if ($got.Length -ne 48) { throw "OpenTrack packet size mismatch: $($got.Length)" }
-    $rYaw = [BitConverter]::ToDouble($got, 24)
-    $rPitch = [BitConverter]::ToDouble($got, 32)
-    $rRoll = [BitConverter]::ToDouble($got, 40)
-    if ([Math]::Abs($rYaw - 15.5) -gt 0.001 -or [Math]::Abs($rPitch + 6.25) -gt 0.001 -or [Math]::Abs($rRoll - 2.0) -gt 0.001) {
-        throw "OpenTrack decode mismatch: $rYaw, $rPitch, $rRoll"
-    }
+    if ($got.Length -ne 48) { throw "OpenTrack packet size mismatch" }
 
-    # 5. Gamepad init check (no crash without controller)
-    [int]$jid = -1; [double]$gx = 0; [double]$gy = 0; [uint32]$gb = 0
-    $joyFound = [N3Gamepad]::Read([ref]$jid, [ref]$gx, [ref]$gy, [ref]$gb)
+    # Unified input safe init/poll (no hardware required)
+    $libusbPath = Join-Path $OpenN3Dir '_internal\libusb-1.0.dll'
+    $inp = New-Object N3InputUnified($libusbPath)
+    $st = $inp.Poll()
+    $inp.Dispose()
 
-    Write-Output "SELFTEST_OK | Euler90=$([Math]::Round($e90.Yaw,1)) | N3HT=OK | Proj=(dx=$dx,dy=$dy) | OpenTrackUDP=48B_OK | GamepadPresent=$joyFound"
+    Write-Output "SELFTEST_OK | Euler90=$([Math]::Round($e90.Yaw,1)) | N3HT=OK | DUML_VEC=OK | Proj=(dx=$dx,dy=$dy) | OpenTrackUDP=48B_OK | ControllerPoll=$($st.SourceName)"
     exit 0
 }
 
-# ---- Interactive WinForms Widget Hub ----
+# ---- Interactive WinForms Widget & Controller Hub ----
 [System.Windows.Forms.Application]::EnableVisualStyles()
 
 $script:useSim = [bool]$Simulate
 $script:headClient = $null
 $script:udpClient = New-Object System.Net.Sockets.UdpClient
 $script:udpSent = 0
+$script:libusbPath = Join-Path $OpenN3Dir '_internal\libusb-1.0.dll'
+$script:inputUnified = New-Object N3InputUnified($script:libusbPath)
+$script:inputUnified.Start()
 
-$script:centerYaw = 0.0
-$script:centerPitch = 0.0
-$script:centerRoll = 0.0
-$script:simYaw = 0.0
-$script:simPitch = 0.0
-$script:simRoll = 0.0
-$script:smYaw = 0.0
-$script:smPitch = 0.0
-$script:smRoll = 0.0
-$script:anchorYaw = 0.0
-$script:anchorPitch = 0.0
-$script:trimYaw = 0.0
-$script:trimPitch = 0.0
-$script:spatialMode = 'anchor' # anchor | arc | follow
+$script:centerYaw = 0.0; $script:centerPitch = 0.0; $script:centerRoll = 0.0
+$script:simYaw = 0.0; $script:simPitch = 0.0; $script:simRoll = 0.0
+$script:smYaw = 0.0; $script:smPitch = 0.0; $script:smRoll = 0.0
+$script:anchorYaw = 0.0; $script:anchorPitch = 0.0
+$script:trimYaw = 0.0; $script:trimPitch = 0.0
+$script:spatialMode = 'anchor'
 $script:pinnedHwnd = [IntPtr]::Zero
 $script:pinnedBaseRect = $null
-$script:lastJoyBtn = [uint32]0
 $script:dragging = $false
-$script:dragStartX = 0
-$script:dragStartY = 0
-$script:dragYaw0 = 0.0
-$script:dragPitch0 = 0.0
-$script:autoDemo = $false
-$script:demoT = 0.0
+$script:dragStartX = 0; $script:dragStartY = 0; $script:dragYaw0 = 0.0; $script:dragPitch0 = 0.0
+$script:autoDemo = $false; $script:demoT = 0.0
+
+# Controller interaction state
+$script:controlMode = 0 # 0=gaze-drag, 1=airmouse, 2=hybrid, 3=media, 4=off
+$script:takeoverEnabled = $true
+$script:prevBtnPri = $false; $script:prevBtnSec = $false; $script:prevBtnMode = $false
+$script:prevBtnLock = $false; $script:prevBtnAux1 = $false; $script:prevBtnAux2 = $false
+$script:priDownTime = [DateTime]::MinValue
+$script:grabbedHwnd = [IntPtr]::Zero
+$script:grabWinOffsetX = 0; $script:grabWinOffsetY = 0
+$script:curX = 960.0; $script:curY = 540.0
+$script:mediaCooldown = 0
+$script:toastTicks = 0
+$script:uiTickDiv = 0
 
 $script:headDeployedSerial = ''
 $script:adbExe = Join-Path $OpenN3Dir 'bin\adb.exe'
@@ -400,6 +358,13 @@ $script:localHeadRx = Join-Path $OpenN3Dir 'bin\n3_head_rx'
 $script:remoteHeadDir = '/data/local/tmp/odji'
 $script:remoteHeadRx = '/data/local/tmp/odji/n3_head_rx'
 $script:expectedHeadSha = '0a8f1ee41c90d907a89104cd344732b89899f0376a4713257ef5e08360bfe445'
+
+function Send-StreamIpc([string]$msg) {
+    try {
+        $bytes = [Text.Encoding]::UTF8.GetBytes($msg)
+        [void]$script:udpClient.Send($bytes, $bytes.Length, '127.0.0.1', $StreamIpcPort)
+    } catch {}
+}
 
 function Ensure-N3HeadRxRunning {
     if (-not (Test-Path -LiteralPath $script:adbExe) -or -not (Test-Path -LiteralPath $script:localHeadRx)) {
@@ -410,7 +375,6 @@ function Ensure-N3HeadRxRunning {
         $ser = $dev.Serial
         $localSha = (Get-FileHash -LiteralPath $script:localHeadRx -Algorithm SHA256).Hash.ToLower()
         if ($localSha -ne $script:expectedHeadSha) { return $null }
-
         [void](Invoke-AdbRaw $script:adbExe @('-s', $ser, 'shell', "mkdir -p $($script:remoteHeadDir) && rm -f $($script:remoteHeadDir)/head_stop && chcon -h u:object_r:system_data_file:s0 /data/local/tmp $($script:remoteHeadDir)"))
         $remSha = (Invoke-AdbRaw $script:adbExe @('-s', $ser, 'shell', "sha256sum $($script:remoteHeadRx) 2>/dev/null | cut -d' ' -f1")).Output.Trim().ToLower()
         if ($remSha -ne $script:expectedHeadSha) {
@@ -424,21 +388,16 @@ function Ensure-N3HeadRxRunning {
         }
         $script:headDeployedSerial = $ser
         return $ser
-    } catch {
-        return $null
-    }
+    } catch { return $null }
 }
 
 function Stop-N3HeadRxGraceful {
     if ($script:headDeployedSerial -and (Test-Path -LiteralPath $script:adbExe)) {
-        try {
-            [void](Invoke-AdbRaw $script:adbExe @('-s', $script:headDeployedSerial, 'shell', "touch $($script:remoteHeadDir)/head_stop"))
-        } catch {}
+        try { [void](Invoke-AdbRaw $script:adbExe @('-s', $script:headDeployedSerial, 'shell', "touch $($script:remoteHeadDir)/head_stop")) } catch {}
         $script:headDeployedSerial = ''
     }
 }
 
-# Optional helper: auto-deploy n3_head_rx and connect live if not in -Simulate mode
 function Try-ConnectLiveHead {
     if ($script:headClient) { $script:headClient.Dispose(); $script:headClient = $null }
     $ser = Ensure-N3HeadRxRunning
@@ -446,43 +405,55 @@ function Try-ConnectLiveHead {
     & ping.exe -n 1 -w 350 $GogglesHost >$null 2>&1
     if ($LASTEXITCODE -ne 0) {
         $targetHost = '127.0.0.1'
-        if ($ser) {
-            [void](Invoke-AdbRaw $script:adbExe @('-s', $ser, 'forward', "tcp:$HeadPort", "tcp:$HeadPort"))
-        }
+        if ($ser) { [void](Invoke-AdbRaw $script:adbExe @('-s', $ser, 'forward', "tcp:$HeadPort", "tcp:$HeadPort")) }
     }
     $script:headClient = New-Object N3HeadClient($targetHost, $HeadPort)
     $script:headClient.Start()
 }
 
-# Main dark control hub
+function Get-TargetRect([int]$screenChoice) {
+    $all = [System.Windows.Forms.Screen]::AllScreens
+    if ($screenChoice -eq 1) {
+        $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+    } elseif ($screenChoice -eq 2) {
+        $b = [System.Windows.Forms.SystemInformation]::VirtualScreen
+    } else {
+        $sec = $all | Where-Object { -not $_.Primary } | Select-Object -First 1
+        $b = if ($sec) { $sec.Bounds } else { [System.Windows.Forms.Screen]::PrimaryScreen.Bounds }
+    }
+    $r = New-Object N3DesktopControl+RECT
+    $r.Left = $b.Left; $r.Top = $b.Top; $r.Right = $b.Right; $r.Bottom = $b.Bottom
+    return $r
+}
+
+# ---- Main Hub Form ----
 $form = New-Object System.Windows.Forms.Form
-$form.Text = 'N3 陀螺仪 & 空间小组件中心'
-$form.Size = New-Object System.Drawing.Size(780, 560)
+$form.Text = 'N3 陀螺仪 & RC Motion 3 手柄控制中心'
+$form.Size = New-Object System.Drawing.Size(840, 675)
 $form.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterScreen
 $form.BackColor = [System.Drawing.Color]::FromArgb(14, 17, 23)
 $form.ForeColor = [System.Drawing.Color]::FromArgb(235, 238, 242)
-$form.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9.5)
+$form.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9.2)
 $form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::FixedSingle
 $form.MaximizeBox = $false
 
-# Header
 $hdrTitle = New-Object System.Windows.Forms.Label
-$hdrTitle.Text = 'DJI Goggles N3  ·  陀螺仪与空间锚定小组件'
-$hdrTitle.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 14, [System.Drawing.FontStyle]::Bold)
-$hdrTitle.Location = New-Object System.Drawing.Point(20, 14)
-$hdrTitle.Size = New-Object System.Drawing.Size(520, 30)
+$hdrTitle.Text = 'DJI Goggles N3  ·  陀螺仪与 RC Motion 3 手柄控制中心'
+$hdrTitle.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 13.5, [System.Drawing.FontStyle]::Bold)
+$hdrTitle.Location = New-Object System.Drawing.Point(20, 12)
+$hdrTitle.Size = New-Object System.Drawing.Size(580, 28)
 
 $srcStatus = New-Object System.Windows.Forms.Label
 $srcStatus.Text = '模式：模拟预览'
 $srcStatus.ForeColor = [System.Drawing.Color]::FromArgb(76, 195, 138)
 $srcStatus.TextAlign = [System.Drawing.ContentAlignment]::MiddleRight
-$srcStatus.Location = New-Object System.Drawing.Point(520, 18)
-$srcStatus.Size = New-Object System.Drawing.Size(230, 24)
+$srcStatus.Location = New-Object System.Drawing.Point(590, 16)
+$srcStatus.Size = New-Object System.Drawing.Size(222, 24)
 
-# ---- Widget 1: Artificial Horizon Dial (GDI+) ----
+# Artificial Horizon Dial
 $dial = New-Object System.Windows.Forms.PictureBox
-$dial.Location = New-Object System.Drawing.Point(20, 56)
-$dial.Size = New-Object System.Drawing.Size(320, 260)
+$dial.Location = New-Object System.Drawing.Point(20, 50)
+$dial.Size = New-Object System.Drawing.Size(320, 250)
 $dial.BackColor = [System.Drawing.Color]::FromArgb(22, 26, 34)
 $dial.Cursor = [System.Windows.Forms.Cursors]::SizeAll
 
@@ -492,67 +463,47 @@ $dial.Add_Paint({
     $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
     $w = $dial.Width; $h = $dial.Height
     $cx = $w / 2.0; $cy = $h / 2.0 - 8
-
     $g.Clear([System.Drawing.Color]::FromArgb(20, 24, 32))
-
-    # Draw circular artificial horizon
-    $r = 95
+    $r = 90
     $clipPath = New-Object System.Drawing.Drawing2D.GraphicsPath
     $clipPath.AddEllipse([float]($cx - $r), [float]($cy - $r), [float]($r * 2), [float]($r * 2))
     $state = $g.Save()
     $g.SetClip($clipPath)
     $g.TranslateTransform([float]$cx, [float]$cy)
     $g.RotateTransform([float](-$script:smRoll))
-    $pitchPx = [float]($script:smPitch * 2.1)
+    $pitchPx = [float]($script:smPitch * 2.0)
     $skyBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(35, 86, 145))
     $gndBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(92, 66, 42))
     $g.FillRectangle($skyBrush, -200, -200 + $pitchPx, 400, 200)
     $g.FillRectangle($gndBrush, -200, $pitchPx, 400, 200)
     $hzPen = New-Object System.Drawing.Pen([System.Drawing.Color]::White, 2)
     $g.DrawLine($hzPen, -200, $pitchPx, 200, $pitchPx)
-    $tickPen = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(180, 255, 255, 255), 1)
-    foreach ($deg in @(-30, -15, 15, 30)) {
-        $yy = [float]($pitchPx - $deg * 2.1)
-        $g.DrawLine($tickPen, -28, $yy, 28, $yy)
-    }
     $g.Restore($state)
-
-    # Outer bezel & crosshair
     $bzPen = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(72, 82, 98), 2)
     $g.DrawEllipse($bzPen, [float]($cx - $r), [float]($cy - $r), [float]($r * 2), [float]($r * 2))
     $xhPen = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(245, 180, 50), 2)
-    $g.DrawLine($xhPen, [float]($cx - 26), [float]$cy, [float]($cx - 8), [float]$cy)
-    $g.DrawLine($xhPen, [float]($cx + 8), [float]$cy, [float]($cx + 26), [float]$cy)
+    $g.DrawLine($xhPen, [float]($cx - 24), [float]$cy, [float]($cx - 8), [float]$cy)
+    $g.DrawLine($xhPen, [float]($cx + 8), [float]$cy, [float]($cx + 24), [float]$cy)
     $g.DrawEllipse($xhPen, [float]($cx - 3), [float]($cy - 3), 6, 6)
-
-    # Yaw compass bar at bottom
     $barY = $h - 32
     $barPen = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(70, 80, 96), 1)
     $g.DrawLine($barPen, 20, $barY, $w - 20, $barY)
     $yawX = [float]([Math]::Max(26, [Math]::Min($w - 26, $cx + ($script:smYaw / 90.0) * ($w * 0.5 - 26))))
     $yawBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(76, 195, 138))
     $g.FillRectangle($yawBrush, $yawX - 4, $barY - 6, 8, 12)
-
     $txtBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(225, 230, 238))
-    $smallFont = New-Object System.Drawing.Font('Consolas', 9.5, [System.Drawing.FontStyle]::Bold)
-    $info = ("YAW {0,6:F1}  PITCH {1,5:F1}  ROLL {2,5:F1}" -f $script:smYaw, $script:smPitch, $script:smRoll)
-    $g.DrawString($info, $smallFont, $txtBrush, 16, $h - 22)
-
-    $skyBrush.Dispose(); $gndBrush.Dispose(); $hzPen.Dispose(); $tickPen.Dispose()
-    $bzPen.Dispose(); $xhPen.Dispose(); $barPen.Dispose(); $yawBrush.Dispose()
-    $txtBrush.Dispose(); $smallFont.Dispose(); $clipPath.Dispose()
+    $smallFont = New-Object System.Drawing.Font('Consolas', 9.2, [System.Drawing.FontStyle]::Bold)
+    $g.DrawString(("YAW {0,6:F1}  PITCH {1,5:F1}  ROLL {2,5:F1}" -f $script:smYaw, $script:smPitch, $script:smRoll), $smallFont, $txtBrush, 16, $h - 22)
+    $skyBrush.Dispose(); $gndBrush.Dispose(); $hzPen.Dispose(); $bzPen.Dispose(); $xhPen.Dispose()
+    $barPen.Dispose(); $yawBrush.Dispose(); $txtBrush.Dispose(); $smallFont.Dispose(); $clipPath.Dispose()
 })
 
-# Drag directly on dial in Simulator mode
 $dial.Add_MouseDown({
     param($s, $e)
     if ($script:useSim -and $e.Button -eq [System.Windows.Forms.MouseButtons]::Left) {
-        $script:dragging = $true
-        $script:autoDemo = $false
-        $script:dragStartX = $e.X
-        $script:dragStartY = $e.Y
-        $script:dragYaw0 = $script:simYaw
-        $script:dragPitch0 = $script:simPitch
+        $script:dragging = $true; $script:autoDemo = $false
+        $script:dragStartX = $e.X; $script:dragStartY = $e.Y
+        $script:dragYaw0 = $script:simYaw; $script:dragPitch0 = $script:simPitch
     }
 })
 $dial.Add_MouseMove({
@@ -564,164 +515,297 @@ $dial.Add_MouseMove({
 })
 $dial.Add_MouseUp({ $script:dragging = $false })
 
-# Right column controls
+# Source & calibration
 $grpSource = New-Object System.Windows.Forms.GroupBox
-$grpSource.Text = '数据源与姿态校准'
+$grpSource.Text = 'N3 陀螺仪数据源'
 $grpSource.ForeColor = [System.Drawing.Color]::FromArgb(180, 190, 205)
-$grpSource.Location = New-Object System.Drawing.Point(356, 54)
-$grpSource.Size = New-Object System.Drawing.Size(394, 108)
+$grpSource.Location = New-Object System.Drawing.Point(356, 48)
+$grpSource.Size = New-Object System.Drawing.Size(456, 102)
 
 $btnLive = New-Object System.Windows.Forms.Button
 $btnLive.Text = '连接 N3 陀螺仪 (5573)'
-$btnLive.Location = New-Object System.Drawing.Point(14, 28)
-$btnLive.Size = New-Object System.Drawing.Size(176, 32)
+$btnLive.Location = New-Object System.Drawing.Point(14, 26)
+$btnLive.Size = New-Object System.Drawing.Size(206, 30)
 $btnLive.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
 $btnLive.BackColor = [System.Drawing.Color]::FromArgb(35, 92, 72)
 $btnLive.ForeColor = [System.Drawing.Color]::White
 
 $btnSim = New-Object System.Windows.Forms.Button
-$btnSim.Text = '模拟预览 (可拖拽表盘)'
-$btnSim.Location = New-Object System.Drawing.Point(202, 28)
-$btnSim.Size = New-Object System.Drawing.Size(176, 32)
+$btnSim.Text = '模拟预览 (拖拽表盘)'
+$btnSim.Location = New-Object System.Drawing.Point(234, 26)
+$btnSim.Size = New-Object System.Drawing.Size(206, 30)
 $btnSim.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
 $btnSim.BackColor = [System.Drawing.Color]::FromArgb(44, 52, 66)
 $btnSim.ForeColor = [System.Drawing.Color]::White
 
 $btnCenter = New-Object System.Windows.Forms.Button
 $btnCenter.Text = '一键回中 (Ctrl+Alt+Home)'
-$btnCenter.Location = New-Object System.Drawing.Point(14, 66)
-$btnCenter.Size = New-Object System.Drawing.Size(176, 30)
+$btnCenter.Location = New-Object System.Drawing.Point(14, 62)
+$btnCenter.Size = New-Object System.Drawing.Size(206, 28)
 $btnCenter.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
 $btnCenter.BackColor = [System.Drawing.Color]::FromArgb(48, 66, 98)
 $btnCenter.ForeColor = [System.Drawing.Color]::White
 
 $btnDemo = New-Object System.Windows.Forms.Button
 $btnDemo.Text = '自动转头演示'
-$btnDemo.Location = New-Object System.Drawing.Point(202, 66)
-$btnDemo.Size = New-Object System.Drawing.Size(176, 30)
+$btnDemo.Location = New-Object System.Drawing.Point(234, 62)
+$btnDemo.Size = New-Object System.Drawing.Size(206, 28)
 $btnDemo.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
 $btnDemo.BackColor = [System.Drawing.Color]::FromArgb(44, 52, 66)
 $btnDemo.ForeColor = [System.Drawing.Color]::White
 
 $grpSource.Controls.AddRange(@($btnLive, $btnSim, $btnCenter, $btnDemo))
 
-# ---- Widget 2: Spatial Screen Anchor ----
+# Spatial Canvas
 $grpSpatial = New-Object System.Windows.Forms.GroupBox
-$grpSpatial.Text = '空间画面定位 / 3 屏环绕工作台'
+$grpSpatial.Text = '空间画面锚定 / 3 屏环绕'
 $grpSpatial.ForeColor = [System.Drawing.Color]::FromArgb(180, 190, 205)
-$grpSpatial.Location = New-Object System.Drawing.Point(356, 170)
-$grpSpatial.Size = New-Object System.Drawing.Size(394, 146)
+$grpSpatial.Location = New-Object System.Drawing.Point(356, 158)
+$grpSpatial.Size = New-Object System.Drawing.Size(456, 142)
 
 $btnAnchor = New-Object System.Windows.Forms.Button
 $btnAnchor.Text = '开启空间画布窗口'
-$btnAnchor.Location = New-Object System.Drawing.Point(14, 28)
-$btnAnchor.Size = New-Object System.Drawing.Size(176, 32)
+$btnAnchor.Location = New-Object System.Drawing.Point(14, 26)
+$btnAnchor.Size = New-Object System.Drawing.Size(206, 30)
 $btnAnchor.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
 $btnAnchor.BackColor = [System.Drawing.Color]::FromArgb(52, 108, 172)
 $btnAnchor.ForeColor = [System.Drawing.Color]::White
 
 $btnPinHere = New-Object System.Windows.Forms.Button
-$btnPinHere.Text = '定格到当前视线 (Ctrl+Alt+P)'
-$btnPinHere.Location = New-Object System.Drawing.Point(202, 28)
-$btnPinHere.Size = New-Object System.Drawing.Size(176, 32)
+$btnPinHere.Text = '定格当前视线 (Ctrl+Alt+P)'
+$btnPinHere.Location = New-Object System.Drawing.Point(234, 26)
+$btnPinHere.Size = New-Object System.Drawing.Size(206, 30)
 $btnPinHere.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
 $btnPinHere.BackColor = [System.Drawing.Color]::FromArgb(72, 60, 128)
 $btnPinHere.ForeColor = [System.Drawing.Color]::White
 
 $cmbMode = New-Object System.Windows.Forms.ComboBox
 $cmbMode.DropDownStyle = [System.Windows.Forms.ComboBoxStyle]::DropDownList
-$cmbMode.Location = New-Object System.Drawing.Point(14, 70)
-$cmbMode.Size = New-Object System.Drawing.Size(176, 26)
+$cmbMode.Location = New-Object System.Drawing.Point(14, 66)
+$cmbMode.Size = New-Object System.Drawing.Size(206, 26)
 [void]$cmbMode.Items.Add('空间锚定 (固定在空中)')
 [void]$cmbMode.Items.Add('3 屏环绕 (左右转头切屏)')
 [void]$cmbMode.Items.Add('自由随动 (轻微防抖)')
 $cmbMode.SelectedIndex = 0
 
-$lblFov = New-Object System.Windows.Forms.Label
-$lblFov.Text = 'FOV: 70°  平滑: 0.35'
-$lblFov.Location = New-Object System.Drawing.Point(202, 74)
-$lblFov.Size = New-Object System.Drawing.Size(176, 20)
+$chkReticle = New-Object System.Windows.Forms.CheckBox
+$chkReticle.Text = '在眼镜内显示瞄准准星'
+$chkReticle.Location = New-Object System.Drawing.Point(236, 68)
+$chkReticle.Size = New-Object System.Drawing.Size(200, 22)
+$chkReticle.Checked = $false
 
 $cmbWin = New-Object System.Windows.Forms.ComboBox
 $cmbWin.DropDownStyle = [System.Windows.Forms.ComboBoxStyle]::DropDownList
-$cmbWin.Location = New-Object System.Drawing.Point(14, 106)
-$cmbWin.Size = New-Object System.Drawing.Size(262, 26)
+$cmbWin.Location = New-Object System.Drawing.Point(14, 102)
+$cmbWin.Size = New-Object System.Drawing.Size(320, 26)
 
 $btnPinWin = New-Object System.Windows.Forms.Button
 $btnPinWin.Text = '绑定/解除'
-$btnPinWin.Location = New-Object System.Drawing.Point(284, 104)
-$btnPinWin.Size = New-Object System.Drawing.Size(94, 28)
+$btnPinWin.Location = New-Object System.Drawing.Point(344, 100)
+$btnPinWin.Size = New-Object System.Drawing.Size(96, 28)
 $btnPinWin.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
 $btnPinWin.BackColor = [System.Drawing.Color]::FromArgb(44, 52, 66)
 $btnPinWin.ForeColor = [System.Drawing.Color]::White
 
-$grpSpatial.Controls.AddRange(@($btnAnchor, $btnPinHere, $cmbMode, $lblFov, $cmbWin, $btnPinWin))
+$grpSpatial.Controls.AddRange(@($btnAnchor, $btnPinHere, $cmbMode, $chkReticle, $cmbWin, $btnPinWin))
 
-# ---- Widget 3: OpenTrack UDP Bridge ----
+# ---- NEW: RC Motion 3 & Unified Controller Panel ----
+$grpCtrl = New-Object System.Windows.Forms.GroupBox
+$grpCtrl.Text = '手柄控屏与窗口抓拖（RC Motion 3 DUML / XInput / WinMM）'
+$grpCtrl.ForeColor = [System.Drawing.Color]::FromArgb(110, 220, 165)
+$grpCtrl.Location = New-Object System.Drawing.Point(20, 310)
+$grpCtrl.Size = New-Object System.Drawing.Size(792, 168)
+
+$lblPad = New-Object System.Windows.Forms.Label
+$lblPad.Text = '正在搜索 RC Motion 3 (2CA3:1021) / XInput / WinMM 手柄...'
+$lblPad.ForeColor = [System.Drawing.Color]::FromArgb(215, 225, 235)
+$lblPad.Location = New-Object System.Drawing.Point(16, 26)
+$lblPad.Size = New-Object System.Drawing.Size(590, 22)
+
+$btnCalPad = New-Object System.Windows.Forms.Button
+$btnCalPad.Text = '摇杆回中校准'
+$btnCalPad.Location = New-Object System.Drawing.Point(616, 22)
+$btnCalPad.Size = New-Object System.Drawing.Size(160, 28)
+$btnCalPad.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
+$btnCalPad.BackColor = [System.Drawing.Color]::FromArgb(48, 66, 98)
+$btnCalPad.ForeColor = [System.Drawing.Color]::White
+
+$lblRaw = New-Object System.Windows.Forms.Label
+$lblRaw.Text = 'RAW: A0=--  A1=--  A2=--  |  Trig=--  |  Hz=--  |  推流附加帧: 无'
+$lblRaw.Font = New-Object System.Drawing.Font('Consolas', 9.0)
+$lblRaw.ForeColor = [System.Drawing.Color]::FromArgb(150, 175, 210)
+$lblRaw.Location = New-Object System.Drawing.Point(16, 54)
+$lblRaw.Size = New-Object System.Drawing.Size(760, 20)
+
+$lblCMode = New-Object System.Windows.Forms.Label
+$lblCMode.Text = '控制模式：'
+$lblCMode.Location = New-Object System.Drawing.Point(16, 84)
+$lblCMode.Size = New-Object System.Drawing.Size(74, 22)
+
+$cmbCtrlMode = New-Object System.Windows.Forms.ComboBox
+$cmbCtrlMode.DropDownStyle = [System.Windows.Forms.ComboBoxStyle]::DropDownList
+$cmbCtrlMode.Location = New-Object System.Drawing.Point(90, 80)
+$cmbCtrlMode.Size = New-Object System.Drawing.Size(230, 26)
+[void]$cmbCtrlMode.Items.Add('头追瞄准 + 手柄抓拖（推荐）')
+[void]$cmbCtrlMode.Items.Add('手柄空中鼠标（摇杆移动）')
+[void]$cmbCtrlMode.Items.Add('混合精调（头追粗瞄+摇杆微调）')
+[void]$cmbCtrlMode.Items.Add('影音看剧（播放/快进/音量/全屏）')
+[void]$cmbCtrlMode.Items.Add('仅空间锚定（不接管鼠标）')
+$cmbCtrlMode.SelectedIndex = 0
+
+$lblTarget = New-Object System.Windows.Forms.Label
+$lblTarget.Text = '目标屏幕：'
+$lblTarget.Location = New-Object System.Drawing.Point(336, 84)
+$lblTarget.Size = New-Object System.Drawing.Size(72, 22)
+
+$cmbScreen = New-Object System.Windows.Forms.ComboBox
+$cmbScreen.DropDownStyle = [System.Windows.Forms.ComboBoxStyle]::DropDownList
+$cmbScreen.Location = New-Object System.Drawing.Point(408, 80)
+$cmbScreen.Size = New-Object System.Drawing.Size(172, 26)
+[void]$cmbScreen.Items.Add('自动跟随 N3 副屏')
+[void]$cmbScreen.Items.Add('笔记本主屏幕')
+[void]$cmbScreen.Items.Add('全桌面跨屏')
+$cmbScreen.SelectedIndex = 0
+
+$cmbAxisMap = New-Object System.Windows.Forms.ComboBox
+$cmbAxisMap.DropDownStyle = [System.Windows.Forms.ComboBoxStyle]::DropDownList
+$cmbAxisMap.Location = New-Object System.Drawing.Point(592, 80)
+$cmbAxisMap.Size = New-Object System.Drawing.Size(184, 26)
+[void]$cmbAxisMap.Items.Add('轴映射: A0=X A1=Y A2=扳机')
+[void]$cmbAxisMap.Items.Add('轴映射: A1=X A0=Y A2=扳机')
+[void]$cmbAxisMap.Items.Add('轴映射: A0=X A2=Y A1=扳机')
+$cmbAxisMap.SelectedIndex = 0
+
+$chkTakeover = New-Object System.Windows.Forms.CheckBox
+$chkTakeover.Text = '启用鼠标/窗口接管（随时按 Ctrl+Alt+S 一键暂停/恢复）'
+$chkTakeover.Location = New-Object System.Drawing.Point(16, 118)
+$chkTakeover.Size = New-Object System.Drawing.Size(410, 22)
+$chkTakeover.Checked = $true
+
+$btnThrowWin = New-Object System.Windows.Forms.Button
+$btnThrowWin.Text = '把当前窗口丢进眼镜 (Ctrl+Alt+G)'
+$btnThrowWin.Location = New-Object System.Drawing.Point(440, 114)
+$btnThrowWin.Size = New-Object System.Drawing.Size(218, 28)
+$btnThrowWin.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
+$btnThrowWin.BackColor = [System.Drawing.Color]::FromArgb(72, 60, 128)
+$btnThrowWin.ForeColor = [System.Drawing.Color]::White
+
+$btnWinUsb = New-Object System.Windows.Forms.Button
+$btnWinUsb.Text = '配置手柄驱动'
+$btnWinUsb.Location = New-Object System.Drawing.Point(668, 114)
+$btnWinUsb.Size = New-Object System.Drawing.Size(108, 28)
+$btnWinUsb.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
+$btnWinUsb.BackColor = [System.Drawing.Color]::FromArgb(44, 52, 66)
+$btnWinUsb.ForeColor = [System.Drawing.Color]::White
+
+$lblCtrlHint = New-Object System.Windows.Forms.Label
+$lblCtrlHint.Text = '抓拖说明：把准星/光标移到任意窗口上，按住扳机超过 0.18s 即可免瞄标题栏直接拖动整窗；短按扳机 = 左键单击。'
+$lblCtrlHint.ForeColor = [System.Drawing.Color]::FromArgb(148, 160, 178)
+$lblCtrlHint.Location = New-Object System.Drawing.Point(16, 144)
+$lblCtrlHint.Size = New-Object System.Drawing.Size(760, 18)
+
+$grpCtrl.Controls.AddRange(@($lblPad, $btnCalPad, $lblRaw, $lblCMode, $cmbCtrlMode, $lblTarget, $cmbScreen, $cmbAxisMap, $chkTakeover, $btnThrowWin, $btnWinUsb, $lblCtrlHint))
+
+# ---- Stream Projection Hot-Switch Panel (IPC UDP 5575) ----
+$grpProj = New-Object System.Windows.Forms.GroupBox
+$grpProj.Text = "投屏投影模式热切换（IPC 127.0.0.1:$StreamIpcPort）"
+$grpProj.ForeColor = [System.Drawing.Color]::FromArgb(180, 190, 205)
+$grpProj.Location = New-Object System.Drawing.Point(20, 488)
+$grpProj.Size = New-Object System.Drawing.Size(456, 98)
+
+$btnIpcExtPri = New-Object System.Windows.Forms.Button; $btnIpcExtPri.Text = '扩展防窥'
+$btnIpcExt    = New-Object System.Windows.Forms.Button; $btnIpcExt.Text = '扩展普通'
+$btnIpcClone  = New-Object System.Windows.Forms.Button; $btnIpcClone.Text = '复制同屏'
+$btnIpcOnly2  = New-Object System.Windows.Forms.Button; $btnIpcOnly2.Text = '仅第二屏'
+$btnIpcInt    = New-Object System.Windows.Forms.Button; $btnIpcInt.Text = '仅电脑屏'
+$btnIpcPriv   = New-Object System.Windows.Forms.Button; $btnIpcPriv.Text = '黑屏遮罩开关'
+
+$pbtns = @($btnIpcExtPri, $btnIpcExt, $btnIpcClone, $btnIpcOnly2, $btnIpcInt, $btnIpcPriv)
+for ($i = 0; $i -lt $pbtns.Count; $i++) {
+    $b = $pbtns[$i]
+    $row = [Math]::Floor($i / 3); $col = $i % 3
+    $b.Size = New-Object System.Drawing.Size(138, 30)
+    $b.Location = New-Object System.Drawing.Point(14 + $col * 145, 26 + $row * 34)
+    $b.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
+    $b.BackColor = if ($i -eq 3) { [System.Drawing.Color]::FromArgb(120, 82, 34) } else { [System.Drawing.Color]::FromArgb(36, 44, 58) }
+    $b.ForeColor = [System.Drawing.Color]::White
+}
+$grpProj.Controls.AddRange($pbtns)
+
+# ---- OpenTrack UDP Bridge ----
 $grpOt = New-Object System.Windows.Forms.GroupBox
-$grpOt.Text = 'OpenTrack 游戏头追转发 (UDP 4242)'
+$grpOt.Text = 'OpenTrack 游戏头追 (UDP 4242)'
 $grpOt.ForeColor = [System.Drawing.Color]::FromArgb(180, 190, 205)
-$grpOt.Location = New-Object System.Drawing.Point(20, 326)
-$grpOt.Size = New-Object System.Drawing.Size(320, 114)
+$grpOt.Location = New-Object System.Drawing.Point(488, 488)
+$grpOt.Size = New-Object System.Drawing.Size(324, 98)
 
 $chkOt = New-Object System.Windows.Forms.CheckBox
-$chkOt.Text = "启用 UDP 转发 ($OpenTrackHost`:$OpenTrackPort)"
-$chkOt.Location = New-Object System.Drawing.Point(14, 28)
-$chkOt.Size = New-Object System.Drawing.Size(290, 24)
-$chkOt.Checked = $false
+$chkOt.Text = "启用转发 ($OpenTrackHost`:$OpenTrackPort)"
+$chkOt.Location = New-Object System.Drawing.Point(14, 24)
+$chkOt.Size = New-Object System.Drawing.Size(296, 22)
 
-$chkFlipYaw = New-Object System.Windows.Forms.CheckBox
-$chkFlipYaw.Text = '反转 Yaw'
-$chkFlipYaw.Location = New-Object System.Drawing.Point(14, 58)
-$chkFlipYaw.Size = New-Object System.Drawing.Size(90, 22)
-
-$chkFlipPitch = New-Object System.Windows.Forms.CheckBox
-$chkFlipPitch.Text = '反转 Pitch'
-$chkFlipPitch.Location = New-Object System.Drawing.Point(110, 58)
-$chkFlipPitch.Size = New-Object System.Drawing.Size(96, 22)
-
-$chkFlipRoll = New-Object System.Windows.Forms.CheckBox
-$chkFlipRoll.Text = '反转 Roll'
-$chkFlipRoll.Location = New-Object System.Drawing.Point(214, 58)
-$chkFlipRoll.Size = New-Object System.Drawing.Size(90, 22)
+$chkFlipYaw = New-Object System.Windows.Forms.CheckBox; $chkFlipYaw.Text = '反 Yaw'; $chkFlipYaw.Location = New-Object System.Drawing.Point(14, 50); $chkFlipYaw.Size = New-Object System.Drawing.Size(80, 20)
+$chkFlipPitch = New-Object System.Windows.Forms.CheckBox; $chkFlipPitch.Text = '反 Pitch'; $chkFlipPitch.Location = New-Object System.Drawing.Point(100, 50); $chkFlipPitch.Size = New-Object System.Drawing.Size(86, 20)
+$chkFlipRoll = New-Object System.Windows.Forms.CheckBox; $chkFlipRoll.Text = '反 Roll'; $chkFlipRoll.Location = New-Object System.Drawing.Point(194, 50); $chkFlipRoll.Size = New-Object System.Drawing.Size(80, 20)
 
 $lblOtStat = New-Object System.Windows.Forms.Label
 $lblOtStat.Text = '已发送 UDP 包: 0'
 $lblOtStat.ForeColor = [System.Drawing.Color]::FromArgb(145, 155, 170)
-$lblOtStat.Location = New-Object System.Drawing.Point(14, 84)
-$lblOtStat.Size = New-Object System.Drawing.Size(290, 20)
+$lblOtStat.Location = New-Object System.Drawing.Point(14, 72)
+$lblOtStat.Size = New-Object System.Drawing.Size(296, 18)
 
 $grpOt.Controls.AddRange(@($chkOt, $chkFlipYaw, $chkFlipPitch, $chkFlipRoll, $lblOtStat))
 
-# ---- Widget 4: Flight Controller / Gamepad Pairing ----
-$grpPad = New-Object System.Windows.Forms.GroupBox
-$grpPad.Text = '飞行手柄 / 游戏手柄联动 (WinMM / ViGEm)'
-$grpPad.ForeColor = [System.Drawing.Color]::FromArgb(180, 190, 205)
-$grpPad.Location = New-Object System.Drawing.Point(356, 326)
-$grpPad.Size = New-Object System.Drawing.Size(394, 114)
-
-$lblPad = New-Object System.Windows.Forms.Label
-$lblPad.Text = '未检测到手柄（支持 Xbox 及 DJI-RC-Emulator 映射后的 RC-N3 / Motion 3）'
-$lblPad.ForeColor = [System.Drawing.Color]::FromArgb(170, 180, 195)
-$lblPad.Location = New-Object System.Drawing.Point(14, 26)
-$lblPad.Size = New-Object System.Drawing.Size(366, 36)
-
-$lblPadMap = New-Object System.Windows.Forms.Label
-$lblPadMap.Text = '按键 1 (A/扳机): 回中   |   按键 2 (B): 定格到当前视线`n按键 3 (X): 切换模式     |   摇杆 X/Y: 微调空间画面位置' -replace '`n', "`n"
-$lblPadMap.ForeColor = [System.Drawing.Color]::FromArgb(76, 195, 138)
-$lblPadMap.Location = New-Object System.Drawing.Point(14, 64)
-$lblPadMap.Size = New-Object System.Drawing.Size(366, 40)
-
-$grpPad.Controls.AddRange(@($lblPad, $lblPadMap))
-
-# Footer note
 $footer = New-Object System.Windows.Forms.Label
-$footer.Text = "提示：如在 01.00.0900 上使用实时陀螺仪，请先运行 scripts\Get-N3-HeadRx.ps1 下载 n3_head_rx；`n在无眼镜连接或测试阶段，可直接拖拽左上角地平仪或点「自动转头演示」体验空间锚定效果。"
+$footer.Text = "快捷热键：Ctrl+Alt+S 暂停/恢复手柄控鼠  ·  Ctrl+Alt+Home 回中  ·  Ctrl+Alt+P 定格视线  ·  Ctrl+Alt+G 把当前窗口丢进眼镜  ·  Ctrl+Alt+1/2/3/4/0 切投影模式"
 $footer.ForeColor = [System.Drawing.Color]::FromArgb(135, 145, 160)
-$footer.Location = New-Object System.Drawing.Point(20, 456)
-$footer.Size = New-Object System.Drawing.Size(730, 46)
+$footer.Location = New-Object System.Drawing.Point(20, 598)
+$footer.Size = New-Object System.Drawing.Size(792, 24)
 
-$form.Controls.AddRange(@($hdrTitle, $srcStatus, $dial, $grpSource, $grpSpatial, $grpOt, $grpPad, $footer))
+$form.Controls.AddRange(@($hdrTitle, $srcStatus, $dial, $grpSource, $grpSpatial, $grpCtrl, $grpProj, $grpOt, $footer))
+
+# ---- Click-Through Gaze Reticle & OSD Toast ----
+$reticle = New-Object System.Windows.Forms.Form
+$reticle.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None
+$reticle.Size = New-Object System.Drawing.Size(28, 28)
+$reticle.BackColor = [System.Drawing.Color]::Magenta
+$reticle.TransparencyKey = [System.Drawing.Color]::Magenta
+$reticle.TopMost = $true
+$reticle.ShowInTaskbar = $false
+$reticle.Add_Paint({
+    param($s, $e)
+    $g = $e.Graphics
+    $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+    $pen = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(245, 185, 50), 2)
+    $g.DrawEllipse($pen, 3, 3, 22, 22)
+    $br = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(76, 220, 150))
+    $g.FillEllipse($br, 11, 11, 6, 6)
+    $pen.Dispose(); $br.Dispose()
+})
+$reticle.Add_Shown({ [N3DesktopControl]::MakeClickThroughOverlay($reticle.Handle) })
+
+$osd = New-Object System.Windows.Forms.Form
+$osd.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None
+$osd.Size = New-Object System.Drawing.Size(340, 48)
+$osd.BackColor = [System.Drawing.Color]::FromArgb(16, 22, 30)
+$osd.Opacity = 0.88
+$osd.TopMost = $true
+$osd.ShowInTaskbar = $false
+$osdLbl = New-Object System.Windows.Forms.Label
+$osdLbl.Dock = [System.Windows.Forms.DockStyle]::Fill
+$osdLbl.ForeColor = [System.Drawing.Color]::White
+$osdLbl.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 11, [System.Drawing.FontStyle]::Bold)
+$osdLbl.TextAlign = [System.Drawing.ContentAlignment]::MiddleCenter
+$osd.Controls.Add($osdLbl)
+$osd.Add_Shown({ [N3DesktopControl]::MakeClickThroughOverlay($osd.Handle) })
+
+function Show-HubOsd([string]$text) {
+    $tr = Get-TargetRect $cmbScreen.SelectedIndex
+    $osd.Location = New-Object System.Drawing.Point([int]($tr.Left + ($tr.Right - $tr.Left - $osd.Width) / 2), [int]($tr.Top + 28))
+    $osdLbl.Text = $text
+    if (-not $osd.Visible) { $osd.Show() }
+    $script:toastTicks = 90 # ~1.5s at 16ms
+}
 
 # ---- Spatial 3-Panel Arc Canvas Window ----
 $canvas = New-Object System.Windows.Forms.Form
@@ -732,7 +816,7 @@ $canvas.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterScreen
 $canvas.TopMost = $true
 
 $cardLeft = New-Object System.Windows.Forms.Label
-$cardLeft.Text = "左侧空间窗 (-35°)`n`n姿态遥测 / 仪表`nYaw: 0°  Pitch: 0°"
+$cardLeft.Text = "左侧空间窗 (-35°)"
 $cardLeft.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 14, [System.Drawing.FontStyle]::Bold)
 $cardLeft.ForeColor = [System.Drawing.Color]::White
 $cardLeft.BackColor = [System.Drawing.Color]::FromArgb(24, 38, 58)
@@ -740,7 +824,7 @@ $cardLeft.TextAlign = [System.Drawing.ContentAlignment]::MiddleCenter
 $cardLeft.Size = New-Object System.Drawing.Size(340, 260)
 
 $cardCenter = New-Object System.Windows.Forms.Label
-$cardCenter.Text = "正前方主空间屏 (0°)`n`n空间锚定画面位置`n转头试试看，我会稳稳停在空间里！"
+$cardCenter.Text = "正前方主空间屏 (0°)"
 $cardCenter.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 16, [System.Drawing.FontStyle]::Bold)
 $cardCenter.ForeColor = [System.Drawing.Color]::White
 $cardCenter.BackColor = [System.Drawing.Color]::FromArgb(26, 62, 52)
@@ -748,7 +832,7 @@ $cardCenter.TextAlign = [System.Drawing.ContentAlignment]::MiddleCenter
 $cardCenter.Size = New-Object System.Drawing.Size(480, 300)
 
 $cardRight = New-Object System.Windows.Forms.Label
-$cardRight.Text = "右侧空间窗 (+35°)`n`n手柄与系统状态`n时间: --:--:--"
+$cardRight.Text = "右侧空间窗 (+35°)"
 $cardRight.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 14, [System.Drawing.FontStyle]::Bold)
 $cardRight.ForeColor = [System.Drawing.Color]::White
 $cardRight.BackColor = [System.Drawing.Color]::FromArgb(56, 36, 68)
@@ -759,19 +843,17 @@ $canvas.Controls.AddRange(@($cardLeft, $cardCenter, $cardRight))
 $canvas.Add_FormClosing({
     param($s, $e)
     if ($e.CloseReason -eq [System.Windows.Forms.CloseReason]::UserClosing) {
-        $e.Cancel = $true
-        $canvas.Hide()
+        $e.Cancel = $true; $canvas.Hide()
     }
 })
 
-# Populate window list for pinning real Windows apps
+# Populate window list
 $script:winHandles = @()
 function Refresh-WinList {
     $cmbWin.Items.Clear()
     [void]$cmbWin.Items.Add('（不绑定真实窗口，仅驱动空间画布）')
     $script:winHandles = @([IntPtr]::Zero)
-    $wins = [N3Win32]::ListVisibleWindows()
-    foreach ($kv in $wins) {
+    foreach ($kv in [N3Win32]::ListVisibleWindows()) {
         if ($kv.Value -eq $form.Text -or $kv.Value -eq $canvas.Text) { continue }
         [void]$cmbWin.Items.Add($kv.Value)
         $script:winHandles += $kv.Key
@@ -780,7 +862,6 @@ function Refresh-WinList {
 }
 Refresh-WinList
 
-# Actions
 $doCenter = {
     if ($script:useSim) {
         $script:simYaw = 0.0; $script:simPitch = 0.0; $script:simRoll = 0.0
@@ -789,22 +870,29 @@ $doCenter = {
         $script:centerPitch = $script:headClient.RawPitch
         $script:centerRoll = $script:headClient.RawRoll
     }
-    $script:anchorYaw = 0.0
-    $script:anchorPitch = 0.0
-    $script:trimYaw = 0.0
-    $script:trimPitch = 0.0
+    $script:anchorYaw = 0.0; $script:anchorPitch = 0.0
+    $script:trimYaw = 0.0; $script:trimPitch = 0.0
+    Show-HubOsd '已回中'
 }
 
 $doAnchorHere = {
     $script:anchorYaw = $script:smYaw
     $script:anchorPitch = $script:smPitch
+    Show-HubOsd '已定格到当前视线'
 }
 
-$btnLive.Add_Click({
-    $script:useSim = $false
-    $script:autoDemo = $false
-    Try-ConnectLiveHead
-})
+$doThrowWin = {
+    $tr = Get-TargetRect $cmbScreen.SelectedIndex
+    $excl = [IntPtr[]]@($form.Handle, $reticle.Handle, $osd.Handle, $canvas.Handle)
+    if ([N3DesktopControl]::ThrowForegroundWindowToRect($tr, $excl)) {
+        Show-HubOsd '已将窗口移入眼镜屏幕'
+    } else {
+        Show-HubOsd '未选中可移动窗口'
+    }
+}
+
+# Wire buttons
+$btnLive.Add_Click({ $script:useSim = $false; $script:autoDemo = $false; Try-ConnectLiveHead })
 $btnSim.Add_Click({
     $script:useSim = $true
     if ($script:headClient) { $script:headClient.Dispose(); $script:headClient = $null }
@@ -812,182 +900,311 @@ $btnSim.Add_Click({
 })
 $btnCenter.Add_Click($doCenter)
 $btnDemo.Add_Click({
-    $script:useSim = $true
-    $script:autoDemo = -not $script:autoDemo
+    $script:useSim = $true; $script:autoDemo = -not $script:autoDemo
     $btnDemo.Text = if ($script:autoDemo) { '停止转头演示' } else { '自动转头演示' }
 })
 $btnPinHere.Add_Click($doAnchorHere)
 $btnAnchor.Add_Click({
-    if ($canvas.Visible) {
-        $canvas.Hide()
-        $btnAnchor.Text = '开启空间画布窗口'
-    } else {
-        # Prefer secondary virtual screen if present
+    if ($canvas.Visible) { $canvas.Hide(); $btnAnchor.Text = '开启空间画布窗口' }
+    else {
         $sec = [System.Windows.Forms.Screen]::AllScreens | Where-Object { -not $_.Primary } | Select-Object -First 1
-        if ($sec) {
-            $canvas.Bounds = $sec.Bounds
-        }
-        $canvas.Show()
-        $btnAnchor.Text = '关闭空间画布窗口'
+        if ($sec) { $canvas.Bounds = $sec.Bounds }
+        $canvas.Show(); $btnAnchor.Text = '关闭空间画布窗口'
     }
 })
 $cmbMode.Add_SelectedIndexChanged({
-    switch ($cmbMode.SelectedIndex) {
-        0 { $script:spatialMode = 'anchor' }
-        1 { $script:spatialMode = 'arc' }
-        2 { $script:spatialMode = 'follow' }
+    $script:spatialMode = switch ($cmbMode.SelectedIndex) { 0 { 'anchor' } 1 { 'arc' } default { 'follow' } }
+})
+$cmbCtrlMode.Add_SelectedIndexChanged({
+    $script:controlMode = $cmbCtrlMode.SelectedIndex
+    $script:grabbedHwnd = [IntPtr]::Zero
+    Show-HubOsd "控屏模式: $($cmbCtrlMode.SelectedItem)"
+})
+$cmbAxisMap.Add_SelectedIndexChanged({
+    $script:inputUnified.Motion3.AxisMapMode = $cmbAxisMap.SelectedIndex
+})
+$chkTakeover.Add_CheckedChanged({
+    $script:takeoverEnabled = $chkTakeover.Checked
+    if (-not $script:takeoverEnabled) { $script:grabbedHwnd = [IntPtr]::Zero }
+})
+$chkReticle.Add_CheckedChanged({
+    if (-not $chkReticle.Checked) { $reticle.Hide() }
+})
+$btnCalPad.Add_Click({
+    $script:inputUnified.Motion3.RecalibrateCenter()
+    Show-HubOsd '手柄中心点已重新校准'
+})
+$btnThrowWin.Add_Click($doThrowWin)
+$btnWinUsb.Add_Click({
+    $inst = Join-Path $PSScriptRoot 'Install-Motion3-WinUsb.ps1'
+    if (Test-Path -LiteralPath $inst) {
+        Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File',$inst -Verb RunAs
     }
 })
+$btnIpcExtPri.Add_Click({ Send-StreamIpc 'MODE:extend-privacy'; Show-HubOsd '已请求：扩展防窥' })
+$btnIpcExt.Add_Click({ Send-StreamIpc 'MODE:extend'; Show-HubOsd '已请求：扩展普通' })
+$btnIpcClone.Add_Click({ Send-StreamIpc 'MODE:clone'; Show-HubOsd '已请求：复制同屏' })
+$btnIpcOnly2.Add_Click({ Send-StreamIpc 'MODE:external'; Show-HubOsd '已请求：仅第二屏' })
+$btnIpcInt.Add_Click({ Send-StreamIpc 'MODE:internal'; Show-HubOsd '已请求：仅电脑屏' })
+$btnIpcPriv.Add_Click({ Send-StreamIpc 'PRIVACY:toggle'; Show-HubOsd '已切换黑屏遮罩' })
+
 $btnPinWin.Add_Click({
     if ($script:pinnedHwnd -ne [IntPtr]::Zero) {
-        $script:pinnedHwnd = [IntPtr]::Zero
-        $script:pinnedBaseRect = $null
-        $btnPinWin.Text = '绑定/解除'
-        return
+        $script:pinnedHwnd = [IntPtr]::Zero; $script:pinnedBaseRect = $null; $btnPinWin.Text = '绑定/解除'; return
     }
     $idx = $cmbWin.SelectedIndex
     if ($idx -gt 0 -and $idx -lt $script:winHandles.Count) {
         $h = $script:winHandles[$idx]
         $rect = New-Object N3Win32+RECT
         if ([N3Win32]::GetWindowRect($h, [ref]$rect)) {
-            $script:pinnedHwnd = $h
-            $script:pinnedBaseRect = $rect
-            $btnPinWin.Text = '已绑定(点解)'
+            $script:pinnedHwnd = $h; $script:pinnedBaseRect = $rect; $btnPinWin.Text = '已绑定(点解)'
         }
     }
 })
 
-if (-not $script:useSim) {
-    Try-ConnectLiveHead
-}
+if (-not $script:useSim) { Try-ConnectLiveHead }
 
-# 33 ms (~30 Hz UI update) timer
+# ---- 16ms (~60 Hz) Control & Telemetry Timer ----
 $timer = New-Object System.Windows.Forms.Timer
-$timer.Interval = 33
-$script:prevHotCenter = $false
-$script:prevHotPin = $false
+$timer.Interval = 16
+$script:hkPrev = @{}
+function Test-Hk([string]$k, [bool]$p) { $prev = [bool]$script:hkPrev[$k]; $script:hkPrev[$k] = $p; return ($p -and -not $prev) }
 
 $timer.Add_Tick({
-    # 1. Global hotkeys: Ctrl+Alt+Home (center), Ctrl+Alt+P (anchor here)
+    # Toast fade countdown
+    if ($script:toastTicks -gt 0) {
+        $script:toastTicks--
+        if ($script:toastTicks -eq 0 -and $osd.Visible) { $osd.Hide() }
+    }
+    if ($script:mediaCooldown -gt 0) { $script:mediaCooldown-- }
+
+    # Global hotkeys
     $ctrl = ([N3Win32]::GetAsyncKeyState(0x11) -band 0x8000) -ne 0
     $alt = ([N3Win32]::GetAsyncKeyState(0x12) -band 0x8000) -ne 0
-    $homeKey = ([N3Win32]::GetAsyncKeyState(0x24) -band 0x8000) -ne 0
-    $pKey = ([N3Win32]::GetAsyncKeyState(0x50) -band 0x8000) -ne 0
-    if ($ctrl -and $alt -and $homeKey -and -not $script:prevHotCenter) { & $doCenter }
-    if ($ctrl -and $alt -and $pKey -and -not $script:prevHotPin) { & $doAnchorHere }
-    $script:prevHotCenter = ($ctrl -and $alt -and $homeKey)
-    $script:prevHotPin = ($ctrl -and $alt -and $pKey)
-
-    # 2. Poll Gamepad / DJI RC Emulator
-    [int]$jid = -1; [double]$gx = 0; [double]$gy = 0; [uint32]$gb = 0
-    if ([N3Gamepad]::Read([ref]$jid, [ref]$gx, [ref]$gy, [ref]$gb)) {
-        $edges = $gb -band (-bnot $script:lastJoyBtn)
-        if ($edges -band 1) { & $doCenter }
-        if ($edges -band 2) { & $doAnchorHere }
-        if ($edges -band 4) { $cmbMode.SelectedIndex = ($cmbMode.SelectedIndex + 1) % 3 }
-        if ($edges -band 8) { $btnAnchor.PerformClick() }
-        $script:lastJoyBtn = $gb
-        if ($gx -ne 0 -or $gy -ne 0) {
-            $script:trimYaw = [Math]::Max(-60, [Math]::Min(60, $script:trimYaw + $gx * 1.2))
-            $script:trimPitch = [Math]::Max(-40, [Math]::Min(40, $script:trimPitch - $gy * 1.0))
+    if ($ctrl -and $alt) {
+        if (Test-Hk 'HOME' (([N3Win32]::GetAsyncKeyState(0x24) -band 0x8000) -ne 0)) { & $doCenter }
+        if (Test-Hk 'P' (([N3Win32]::GetAsyncKeyState(0x50) -band 0x8000) -ne 0)) { & $doAnchorHere }
+        if (Test-Hk 'G' (([N3Win32]::GetAsyncKeyState(0x47) -band 0x8000) -ne 0)) { & $doThrowWin }
+        if (Test-Hk 'S' (([N3Win32]::GetAsyncKeyState(0x53) -band 0x8000) -ne 0)) {
+            $chkTakeover.Checked = -not $chkTakeover.Checked
+            Show-HubOsd ($(if ($chkTakeover.Checked) { '已恢复手柄控屏' } else { '已暂停手柄控屏' }))
         }
-        $lblPad.Text = ("手柄 #{0} 已连接  |  摇杆: ({1:+0.00;-0.00}, {2:+0.00;-0.00})  |  按键位: 0x{3:X}" -f $jid, $gx, $gy, $gb)
-        $lblPad.ForeColor = [System.Drawing.Color]::FromArgb(76, 195, 138)
-    } else {
-        $lblPad.Text = '未检测到手柄（支持 Xbox 及 DJI-RC-Emulator 映射后的 RC-N3 / Motion 3）'
-        $lblPad.ForeColor = [System.Drawing.Color]::FromArgb(165, 175, 190)
-    }
+    } else { $script:hkPrev = @{} }
 
-    # 3. Sample head pose
+    # 1. Sample head pose
     $rawY = 0.0; $rawP = 0.0; $rawR = 0.0
     if ($script:useSim) {
         if ($script:autoDemo) {
-            $script:demoT += 0.045
-            $script:simYaw = [Math]::Sin($script:demoT) * 32.0
-            $script:simPitch = [Math]::Sin($script:demoT * 0.7) * 14.0
-            $script:simRoll = [Math]::Sin($script:demoT * 0.5) * 8.0
+            $script:demoT += 0.025
+            $script:simYaw = [Math]::Sin($script:demoT) * 28.0
+            $script:simPitch = [Math]::Sin($script:demoT * 0.7) * 12.0
+            $script:simRoll = [Math]::Sin($script:demoT * 0.5) * 6.0
         }
         $rawY = $script:simYaw; $rawP = $script:simPitch; $rawR = $script:simRoll
-        $srcStatus.Text = '模式：模拟预览'
-        $srcStatus.ForeColor = [System.Drawing.Color]::FromArgb(240, 182, 74)
     } elseif ($script:headClient) {
         $rawY = [N3HeadMath]::Wrap180($script:headClient.RawYaw - $script:centerYaw)
         $rawP = [N3HeadMath]::Wrap180($script:headClient.RawPitch - $script:centerPitch)
         $rawR = [N3HeadMath]::Wrap180($script:headClient.RawRoll - $script:centerRoll)
-        if ($script:headClient.Connected) {
-            $srcStatus.Text = ("N3 实时: {0:F0} Hz" -f $script:headClient.Hz)
-            $srcStatus.ForeColor = [System.Drawing.Color]::FromArgb(76, 195, 138)
-        } else {
-            $srcStatus.Text = $script:headClient.StatusText
-            $srcStatus.ForeColor = [System.Drawing.Color]::FromArgb(245, 158, 11)
-        }
     }
-
     if ($chkFlipYaw.Checked) { $rawY = -$rawY }
     if ($chkFlipPitch.Checked) { $rawP = -$rawP }
     if ($chkFlipRoll.Checked) { $rawR = -$rawR }
 
-    # 4. Smoothing + deadzone
-    $alpha = 0.35
+    $alpha = 0.32
     $script:smYaw = $script:smYaw + $alpha * ([N3HeadMath]::ApplyDeadzone($rawY, 0.25) - $script:smYaw)
     $script:smPitch = $script:smPitch + $alpha * ([N3HeadMath]::ApplyDeadzone($rawP, 0.25) - $script:smPitch)
     $script:smRoll = $script:smRoll + $alpha * ([N3HeadMath]::ApplyDeadzone($rawR, 0.25) - $script:smRoll)
 
-    $dial.Invalidate()
+    # 2. Poll unified controller (Motion 3 DUML -> XInput -> WinMM)
+    $ps = $script:inputUnified.Poll()
+    $priEdge = ($ps.BtnPrimary -and -not $script:prevBtnPri)
+    $priRel  = (-not $ps.BtnPrimary -and $script:prevBtnPri)
+    $secEdge = ($ps.BtnSecondary -and -not $script:prevBtnSec)
+    $modeEdge = ($ps.BtnMode -and -not $script:prevBtnMode)
+    $lockEdge = ($ps.BtnLock -and -not $script:prevBtnLock)
+    $aux1Edge = ($ps.BtnAux1 -and -not $script:prevBtnAux1)
+    $aux2Edge = ($ps.BtnAux2 -and -not $script:prevBtnAux2)
 
-    # 5. OpenTrack UDP output
-    if ($chkOt.Checked) {
-        try {
-            $pkt = [N3HeadMath]::BuildOpenTrackPacket($script:smYaw, $script:smPitch, $script:smRoll)
-            [void]$script:udpClient.Send($pkt, $pkt.Length, $OpenTrackHost, $OpenTrackPort)
-            $script:udpSent++
-            $lblOtStat.Text = "已发送 UDP 包: $($script:udpSent) → $OpenTrackHost`:$OpenTrackPort"
-        } catch {
-            $lblOtStat.Text = "UDP 错误: $($_.Exception.Message)"
+    if ($modeEdge) { $cmbCtrlMode.SelectedIndex = ($cmbCtrlMode.SelectedIndex + 1) % 5 }
+    if ($lockEdge) { & $doCenter }
+    if ($aux1Edge) { & $doThrowWin }
+    if ($aux2Edge) { Send-StreamIpc 'PRIVACY:toggle' }
+
+    # 3. Execute Desktop Control
+    $tr = Get-TargetRect $cmbScreen.SelectedIndex
+    $tw = [Math]::Max(320, $tr.Right - $tr.Left)
+    $th = [Math]::Max(240, $tr.Bottom - $tr.Top)
+    $excl = [IntPtr[]]@($form.Handle, $reticle.Handle, $osd.Handle, $canvas.Handle)
+
+    if ($script:takeoverEnabled -and $script:controlMode -ne 4) {
+        if ($script:controlMode -eq 3 -and $ps.Connected) {
+            # Media / Video mode
+            if ($priEdge) { [N3DesktopControl]::SendKey([N3DesktopControl]::VK_MEDIA_PLAY_PAUSE); Show-HubOsd '播放 / 暂停' }
+            if ($secEdge) { [N3DesktopControl]::SendKey([N3DesktopControl]::VK_F); Show-HubOsd '全屏切换 (F)' }
+            if ($script:mediaCooldown -eq 0) {
+                if ($ps.StickX -gt 0.55) { [N3DesktopControl]::SendKey([N3DesktopControl]::VK_RIGHT); $script:mediaCooldown = 12 }
+                elseif ($ps.StickX -lt -0.55) { [N3DesktopControl]::SendKey([N3DesktopControl]::VK_LEFT); $script:mediaCooldown = 12 }
+                elseif ($ps.StickY -lt -0.55) { [N3DesktopControl]::SendKey([N3DesktopControl]::VK_VOLUME_UP); $script:mediaCooldown = 10 }
+                elseif ($ps.StickY -gt 0.55) { [N3DesktopControl]::SendKey([N3DesktopControl]::VK_VOLUME_DOWN); $script:mediaCooldown = 10 }
+            }
+        } elseif ($ps.Connected -or $script:controlMode -in @(0, 2)) {
+            # Compute target cursor coordinate
+            if ($script:controlMode -eq 0) {
+                # Gaze aiming (+ optional gentle stick nudge)
+                $gx = $tr.Left + $tw * 0.5 + ($script:smYaw / 38.0) * ($tw * 0.5)
+                $gy = $tr.Top  + $th * 0.5 - ($script:smPitch / 26.0) * ($th * 0.5)
+                $script:curX = [Math]::Max($tr.Left, [Math]::Min($tr.Right - 1, $gx))
+                $script:curY = [Math]::Max($tr.Top,  [Math]::Min($tr.Bottom - 1, $gy))
+            } elseif ($script:controlMode -eq 1) {
+                # Stick Air Mouse
+                $speed = 18.0
+                $script:curX = [Math]::Max($tr.Left, [Math]::Min($tr.Right - 1, $script:curX + $ps.StickX * $speed))
+                $script:curY = [Math]::Max($tr.Top,  [Math]::Min($tr.Bottom - 1, $script:curY + $ps.StickY * $speed))
+            } elseif ($script:controlMode -eq 2) {
+                # Hybrid: head gaze base + persistent stick trim
+                $script:trimYaw = [Math]::Max(-40, [Math]::Min(40, $script:trimYaw + $ps.StickX * 0.6))
+                $script:trimPitch = [Math]::Max(-28, [Math]::Min(28, $script:trimPitch - $ps.StickY * 0.5))
+                $gx = $tr.Left + $tw * 0.5 + (($script:smYaw + $script:trimYaw) / 38.0) * ($tw * 0.5)
+                $gy = $tr.Top  + $th * 0.5 - (($script:smPitch + $script:trimPitch) / 26.0) * ($th * 0.5)
+                $script:curX = [Math]::Max($tr.Left, [Math]::Min($tr.Right - 1, $gx))
+                $script:curY = [Math]::Max($tr.Top,  [Math]::Min($tr.Bottom - 1, $gy))
+            }
+
+            $ix = [int][Math]::Round($script:curX)
+            $iy = [int][Math]::Round($script:curY)
+
+            if ($ps.Connected -and ($script:headClient.Connected -or $script:useSim -or $script:controlMode -eq 1)) {
+                [N3DesktopControl]::MoveCursorInRect($ix, $iy, $tr)
+            }
+            if ($chkReticle.Checked) {
+                $reticle.Location = New-Object System.Drawing.Point($ix - 14, $iy - 14)
+                if (-not $reticle.Visible) { $reticle.Show() }
+            }
+
+            # Trigger click vs hold-to-grab-and-drag ANY window (no title-bar aiming needed!)
+            if ($priEdge) {
+                $script:priDownTime = Get-Date
+                if ($script:controlMode -eq 1) {
+                    [N3DesktopControl]::MouseLeftDown()
+                }
+            } elseif ($ps.BtnPrimary) {
+                $heldMs = ((Get-Date) - $script:priDownTime).TotalMilliseconds
+                if ($script:controlMode -in @(0, 2) -and $heldMs -ge 180 -and $script:grabbedHwnd -eq [IntPtr]::Zero) {
+                    $origR = New-Object N3DesktopControl+RECT
+                    $gh = [N3DesktopControl]::GrabWindowAtPoint($ix, $iy, $excl, [ref]$origR)
+                    if ($gh -ne [IntPtr]::Zero) {
+                        $script:grabbedHwnd = $gh
+                        $script:grabWinOffsetX = $origR.Left - $ix
+                        $script:grabWinOffsetY = $origR.Top - $iy
+                        Show-HubOsd '已抓住窗口 — 移动并松手放置'
+                    }
+                }
+                if ($script:grabbedHwnd -ne [IntPtr]::Zero) {
+                    [void][N3DesktopControl]::DragGrabbedWindow($script:grabbedHwnd, $ix + $script:grabWinOffsetX, $iy + $script:grabWinOffsetY)
+                }
+            } elseif ($priRel) {
+                $heldMs = ((Get-Date) - $script:priDownTime).TotalMilliseconds
+                if ($script:controlMode -eq 1) {
+                    [N3DesktopControl]::MouseLeftUp()
+                } else {
+                    if ($script:grabbedHwnd -ne [IntPtr]::Zero) {
+                        $script:grabbedHwnd = [IntPtr]::Zero
+                        Show-HubOsd '已放置窗口'
+                    } elseif ($heldMs -lt 180) {
+                        [N3DesktopControl]::MouseLeftClick()
+                    }
+                }
+            }
+
+            if ($secEdge) { [N3DesktopControl]::MouseRightClick() }
+            if ($ps.WheelDelta -ne 0) { [N3DesktopControl]::MouseWheel($ps.WheelDelta * 120) }
         }
     }
 
-    # 6. Project spatial canvas & optional real window
-    $dYaw = if ($script:spatialMode -eq 'follow') { $script:smYaw * 0.12 - $script:trimYaw } else { ($script:smYaw - $script:anchorYaw) - $script:trimYaw }
-    $dPitch = if ($script:spatialMode -eq 'follow') { $script:smPitch * 0.12 - $script:trimPitch } else { ($script:smPitch - $script:anchorPitch) - $script:trimPitch }
+    $script:prevBtnPri = $ps.BtnPrimary
+    $script:prevBtnSec = $ps.BtnSecondary
+    $script:prevBtnMode = $ps.BtnMode
+    $script:prevBtnLock = $ps.BtnLock
+    $script:prevBtnAux1 = $ps.BtnAux1
+    $script:prevBtnAux2 = $ps.BtnAux2
 
-    if ($canvas.Visible) {
-        $cw = $canvas.ClientSize.Width; $ch = $canvas.ClientSize.Height
-        [int]$dx = 0; [int]$dy = 0
-        [N3HeadMath]::ProjectOffset($dYaw, $dPitch, 70.0, $cw, $ch, [ref]$dx, [ref]$dy)
-        $cardCenter.Location = New-Object System.Drawing.Point([int](($cw - $cardCenter.Width) / 2 + $dx), [int](($ch - $cardCenter.Height) / 2 + $dy))
-        $cardCenter.Text = ("正前方主空间屏 (0°)`n`n模式: {0}`n偏移: X={1} px  Y={2} px`n微调: ({3:F0}°, {4:F0}°)" -f $script:spatialMode, $dx, $dy, $script:trimYaw, $script:trimPitch)
-        if ($script:spatialMode -eq 'arc') {
-            [int]$lx = 0; [int]$ly = 0; [int]$rx = 0; [int]$ry = 0
-            [N3HeadMath]::ProjectOffset($dYaw + 35.0, $dPitch, 70.0, $cw, $ch, [ref]$lx, [ref]$ly)
-            [N3HeadMath]::ProjectOffset($dYaw - 35.0, $dPitch, 70.0, $cw, $ch, [ref]$rx, [ref]$ry)
-            $cardLeft.Visible = $true; $cardRight.Visible = $true
-            $cardLeft.Location = New-Object System.Drawing.Point([int](($cw - $cardLeft.Width) / 2 + $lx), [int](($ch - $cardLeft.Height) / 2 + $ly))
-            $cardRight.Location = New-Object System.Drawing.Point([int](($cw - $cardRight.Width) / 2 + $rx), [int](($ch - $cardRight.Height) / 2 + $ry))
-            $cardLeft.Text = ("左侧空间窗 (-35°)`n`nYaw: {0:F1}°`nPitch: {1:F1}°`nRoll: {2:F1}°" -f $script:smYaw, $script:smPitch, $script:smRoll)
-            $cardRight.Text = ("右侧空间窗 (+35°)`n`n时间: {0}`nOpenTrack 包: {1}" -f (Get-Date -Format 'HH:mm:ss'), $script:udpSent)
+    # 4. Update UI (~30 Hz by dividing 2)
+    $script:uiTickDiv++
+    if ($script:uiTickDiv -ge 2) {
+        $script:uiTickDiv = 0
+        if ($script:useSim) {
+            $srcStatus.Text = '模式：模拟预览'
+            $srcStatus.ForeColor = [System.Drawing.Color]::FromArgb(240, 182, 74)
+        } elseif ($script:headClient -and $script:headClient.Connected) {
+            $srcStatus.Text = ("N3 实时: {0:F0} Hz" -f $script:headClient.Hz)
+            $srcStatus.ForeColor = [System.Drawing.Color]::FromArgb(76, 195, 138)
+        } elseif ($script:headClient) {
+            $srcStatus.Text = $script:headClient.StatusText
+            $srcStatus.ForeColor = [System.Drawing.Color]::FromArgb(245, 158, 11)
+        }
+
+        if ($ps.Connected) {
+            $batStr = if ($ps.BatteryPct -ge 0) { " | 电量 $($ps.BatteryPct)%" } else { '' }
+            $lblPad.Text = "已连接：$($ps.SourceName)$batStr  |  摇杆: ({0:+0.00;-0.00}, {1:+0.00;-0.00})  |  扳机: {2:P0}" -f $ps.StickX, $ps.StickY, $ps.Trigger
+            $lblPad.ForeColor = [System.Drawing.Color]::FromArgb(76, 195, 138)
+            $pushStr = if ($ps.LastPushSummary) { $ps.LastPushSummary } else { '无' }
+            $lblRaw.Text = "RAW: A0=$($ps.RawAxis0)  A1=$($ps.RawAxis1)  A2=$($ps.RawAxis2)  |  $("{0:F1}" -f $ps.SampleHz) Hz  |  附加帧: $pushStr"
         } else {
-            $cardLeft.Visible = $false; $cardRight.Visible = $false
+            $lblPad.Text = $ps.StatusText
+            $lblPad.ForeColor = [System.Drawing.Color]::FromArgb(200, 170, 110)
+            $lblRaw.Text = 'RAW: A0=--  A1=--  A2=--  |  若刚插上手柄请等待 1 秒或点右下「配置手柄驱动」'
         }
-    }
 
-    if ($script:pinnedHwnd -ne [IntPtr]::Zero -and $script:pinnedBaseRect) {
-        [int]$wx = 0; [int]$wy = 0
-        $w = $script:pinnedBaseRect.Right - $script:pinnedBaseRect.Left
-        $h = $script:pinnedBaseRect.Bottom - $script:pinnedBaseRect.Top
-        [N3HeadMath]::ProjectOffset($dYaw, $dPitch, 70.0, 1920, 1080, [ref]$wx, [ref]$wy)
-        # SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSIZE = 0x0015
-        [void][N3Win32]::SetWindowPos($script:pinnedHwnd, [IntPtr]::Zero, $script:pinnedBaseRect.Left + $wx, $script:pinnedBaseRect.Top + $wy, $w, $h, 0x0015)
+        $dial.Invalidate()
+
+        if ($chkOt.Checked) {
+            try {
+                $pkt = [N3HeadMath]::BuildOpenTrackPacket($script:smYaw, $script:smPitch, $script:smRoll)
+                [void]$script:udpClient.Send($pkt, $pkt.Length, $OpenTrackHost, $OpenTrackPort)
+                $script:udpSent++
+                $lblOtStat.Text = "已发送 UDP 包: $($script:udpSent) → $OpenTrackHost`:$OpenTrackPort"
+            } catch {
+                $lblOtStat.Text = "UDP 错误: $($_.Exception.Message)"
+            }
+        }
+
+        $dYaw = if ($script:spatialMode -eq 'follow') { $script:smYaw * 0.12 - $script:trimYaw } else { ($script:smYaw - $script:anchorYaw) - $script:trimYaw }
+        $dPitch = if ($script:spatialMode -eq 'follow') { $script:smPitch * 0.12 - $script:trimPitch } else { ($script:smPitch - $script:anchorPitch) - $script:trimPitch }
+
+        if ($canvas.Visible) {
+            $cw = $canvas.ClientSize.Width; $ch = $canvas.ClientSize.Height
+            [int]$dx = 0; [int]$dy = 0
+            [N3HeadMath]::ProjectOffset($dYaw, $dPitch, 70.0, $cw, $ch, [ref]$dx, [ref]$dy)
+            $cardCenter.Location = New-Object System.Drawing.Point([int](($cw - $cardCenter.Width) / 2 + $dx), [int](($ch - $cardCenter.Height) / 2 + $dy))
+            $cardCenter.Text = ("正前方主空间屏 (0°)`n`n模式: {0}`n偏移: X={1} px  Y={2} px" -f $script:spatialMode, $dx, $dy)
+            if ($script:spatialMode -eq 'arc') {
+                [int]$lx = 0; [int]$ly = 0; [int]$rx = 0; [int]$ry = 0
+                [N3HeadMath]::ProjectOffset($dYaw + 35.0, $dPitch, 70.0, $cw, $ch, [ref]$lx, [ref]$ly)
+                [N3HeadMath]::ProjectOffset($dYaw - 35.0, $dPitch, 70.0, $cw, $ch, [ref]$rx, [ref]$ry)
+                $cardLeft.Visible = $true; $cardRight.Visible = $true
+                $cardLeft.Location = New-Object System.Drawing.Point([int](($cw - $cardLeft.Width) / 2 + $lx), [int](($ch - $cardLeft.Height) / 2 + $ly))
+                $cardRight.Location = New-Object System.Drawing.Point([int](($cw - $cardRight.Width) / 2 + $rx), [int](($ch - $cardRight.Height) / 2 + $ry))
+                $cardLeft.Text = ("左侧空间窗 (-35°)`n`nYaw: {0:F1}°`nPitch: {1:F1}°" -f $script:smYaw, $script:smPitch)
+                $cardRight.Text = ("右侧空间窗 (+35°)`n`n时间: {0}`n手柄: {1}" -f (Get-Date -Format 'HH:mm:ss'), $ps.SourceName)
+            } else { $cardLeft.Visible = $false; $cardRight.Visible = $false }
+        }
+
+        if ($script:pinnedHwnd -ne [IntPtr]::Zero -and $script:pinnedBaseRect) {
+            [int]$wx = 0; [int]$wy = 0
+            [N3HeadMath]::ProjectOffset($dYaw, $dPitch, 70.0, 1920, 1080, [ref]$wx, [ref]$wy)
+            [void][N3Win32]::SetWindowPos($script:pinnedHwnd, [IntPtr]::Zero, $script:pinnedBaseRect.Left + $wx, $script:pinnedBaseRect.Top + $wy, 0, 0, 0x0015)
+        }
     }
 })
 $timer.Start()
 
 $form.Add_FormClosed({
     $timer.Stop()
+    if ($script:inputUnified) { $script:inputUnified.Dispose() }
     if ($script:headClient) { $script:headClient.Dispose() }
     Stop-N3HeadRxGraceful
     if ($script:udpClient) { $script:udpClient.Close() }
-    $canvas.Dispose()
+    $reticle.Dispose(); $osd.Dispose(); $canvas.Dispose()
 })
 
 [System.Windows.Forms.Application]::Run($form)

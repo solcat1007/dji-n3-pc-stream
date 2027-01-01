@@ -3,6 +3,8 @@
     [string]$Encoder = 'auto',
     [ValidateSet('ultra', 'balanced', 'quality')]
     [string]$LatencyMode = 'balanced',
+    [ValidateSet('internal', 'clone', 'extend', 'external')]
+    [string]$ProjectionMode = 'internal',
     [string]$OpenN3Dir = 'D:\OpenN3Display',
     [int]$Width = 1920,
     [int]$Height = 1080,
@@ -58,83 +60,114 @@ if ($Encoder -eq 'auto') {
     Write-Info "Using encoder: $selectedEncoder (latency=$LatencyMode, max-queued=$($profile.MaxQueued), nframes=$($profile.NFrames))"
 }
 
-# 2. Inspect target DXGI output
-$outs = [N3DisplayHelper]::GetDesktopOutputs()
-$targetOut = $outs | Where-Object { $_.OutputIndex -eq $OutputIdx } | Select-Object -First 1
-if (-not $targetOut) {
-    throw "Display output index $OutputIdx not found. Available: $(($outs | ForEach-Object { "$($_.OutputIndex)=$($_.DeviceName)" }) -join ', ')"
-}
-Write-Info "Target display: output=$OutputIdx ($($targetOut.DeviceName), $($targetOut.AdapterName), $($targetOut.Width)x$($targetOut.Height)@$($targetOut.RefreshHz)Hz)"
-
-# 3. Connect to DJI Goggles N3
-$dev = Find-N3Device -AdbExe $adb
-$serial = $dev.Serial
-Write-Info "Connected: $serial (e3t_zv300, fw $($dev.Firmware), root ADB)"
-
-$didModifyDevice = $false
-$didForward = $false
-$stockUiStopped = $false
+# 2. Configure projection mode & inspect target DXGI output
+$outputIdxSpecified = $PSBoundParameters.ContainsKey('OutputIdx')
+$didSwitchProjection = $false
+$extWatchdog = $null
+$targetOut = $null
 
 try {
-    $didModifyDevice = $true
-    $sha12 = Sync-N3Receiver -AdbExe $adb -Serial $serial -RxLocal $rxLocal -RxManifest $rxManifest -RemoteDir $remoteDir -RemoteRx $remoteRx
-    Write-Info "Receiver binary SHA-256 OK ($sha12)"
-
-    Write-Info 'Stopping stock DJI UI (setprop dji.glasses_service 0)...'
-    $stockUiStopped = $true
-    Stop-N3StockUi -AdbExe $adb -Serial $serial
-    Write-Info 'Stock UI stopped cleanly'
-
-    Write-Info "Launching receiver: $remoteRx (${Width}x${Height}, nframes=$($profile.NFrames), max-queued=$($profile.MaxQueued), noHud=$effectiveNoHud)"
-    Start-N3Receiver -AdbExe $adb -Serial $serial -RemoteRx $remoteRx -RemoteLog $remoteLog -Port $port -Width $Width -Height $Height -NFrames $profile.NFrames -MaxQueued $profile.MaxQueued -NoHud:$effectiveNoHud
-    Write-Info "Receiver is listening on port $port"
-
-    $tr = Resolve-N3Transport -AdbExe $adb -Serial $serial -RndisHost $rndisHost -Port $port -UsbAdbOnly:$UsbAdbOnly
-    $didForward = $tr.DidForward
-    Write-Info "Transport: $($tr.Label) ($($tr.Host):$port)"
-
-    if ($selectedEncoder -eq 'dxgi-nvenc') {
-        $bitrateBps = $BitrateMbps * 1000000
-        $senderArgs = @(
-            '--host', $tr.Host,
-            '--port', "$port",
-            '--fps', "$Fps",
-            '--max-fps', "$Fps",
-            '--width', "$Width",
-            '--height', "$Height",
-            '--bitrate', "$bitrateBps",
-            '--gop', '120',
-            '--idr-refresh-sec', "$($profile.IdrRefreshSec)",
-            '--reconnect-sec', '10',
-            '--output', "$OutputIdx"
-        )
-        if ($DurationSec -gt 0) {
-            $senderArgs += @('--duration', "$DurationSec")
+    if ($ProjectionMode -ne 'internal') {
+        $didSwitchProjection = $true
+        if ($ProjectionMode -eq 'external') {
+            $extWatchdog = Start-N3ExternalWatchdog -ParentPid $PID
+            Write-Info 'External mode safety watchdog active (auto-restores laptop screen on unexpected exit)'
         }
-        Write-Info "Starting dxgi-nvenc stream (${Width}x${Height}@${Fps}fps, ${BitrateMbps}Mbps, idrRefresh=$($profile.IdrRefreshSec)s). Press Ctrl+C to stop."
-        & $nativeSender @senderArgs
-        $ec = $LASTEXITCODE
-        Write-Info "Sender exited with code $ec"
-        if ($ec -ne 0) { throw "n3_dxgi_nvenc exited with code $ec" }
-    } else {
-        $ffArgs = Build-N3FfmpegArgs -Mode $selectedEncoder -OutputIdx $OutputIdx -AdapterVendorId $targetOut.VendorId -Width $Width -Height $Height -Fps $Fps -BitrateMbps $BitrateMbps -Gop 120 -VbvDivisor $profile.VbvDivisor
-        Write-Info "Starting $selectedEncoder stream (${Width}x${Height}@${Fps}fps, ${BitrateMbps}Mbps, vbvDiv=$($profile.VbvDivisor)). Press Ctrl+C to stop."
-        $streamer = New-Object N3FfmpegStreamer($ffmpegExe, $ffArgs, $tr.Host, $port)
-        try {
-            $ec = $streamer.Run($DurationSec, $true)
-            if ($ec -ne 0) {
-                throw "$selectedEncoder streamer failed (code $ec): $($streamer.LastError)"
+        Write-Info "Switching Windows projection mode to /$ProjectionMode..."
+        $proj = Set-N3ProjectionMode -Mode $ProjectionMode -Width $Width -Height $Height -Fps $Fps
+        $targetOut = $proj.Output
+        if (-not $outputIdxSpecified) {
+            $OutputIdx = $targetOut.OutputIndex
+        }
+    }
+
+    $outs = [N3DisplayHelper]::GetDesktopOutputs()
+    if (-not $targetOut -or $outputIdxSpecified) {
+        $targetOut = $outs | Where-Object { $_.OutputIndex -eq $OutputIdx } | Select-Object -First 1
+    }
+    if (-not $targetOut) {
+        throw "Display output index $OutputIdx not found. Available: $(($outs | ForEach-Object { "$($_.OutputIndex)=$($_.DeviceName)" }) -join ', ')"
+    }
+    Write-Info "Target display (mode=$ProjectionMode): output=$OutputIdx ($($targetOut.DeviceName), $($targetOut.AdapterName), $($targetOut.Width)x$($targetOut.Height)@$($targetOut.RefreshHz)Hz)"
+
+    # 3. Connect to DJI Goggles N3
+    $dev = Find-N3Device -AdbExe $adb
+    $serial = $dev.Serial
+    Write-Info "Connected: $serial (e3t_zv300, fw $($dev.Firmware), root ADB)"
+
+    $didModifyDevice = $false
+    $didForward = $false
+    $stockUiStopped = $false
+
+    try {
+        $didModifyDevice = $true
+        $sha12 = Sync-N3Receiver -AdbExe $adb -Serial $serial -RxLocal $rxLocal -RxManifest $rxManifest -RemoteDir $remoteDir -RemoteRx $remoteRx
+        Write-Info "Receiver binary SHA-256 OK ($sha12)"
+
+        Write-Info 'Stopping stock DJI UI (setprop dji.glasses_service 0)...'
+        $stockUiStopped = $true
+        Stop-N3StockUi -AdbExe $adb -Serial $serial
+        Write-Info 'Stock UI stopped cleanly'
+
+        Write-Info "Launching receiver: $remoteRx (${Width}x${Height}, nframes=$($profile.NFrames), max-queued=$($profile.MaxQueued), noHud=$effectiveNoHud)"
+        Start-N3Receiver -AdbExe $adb -Serial $serial -RemoteRx $remoteRx -RemoteLog $remoteLog -Port $port -Width $Width -Height $Height -NFrames $profile.NFrames -MaxQueued $profile.MaxQueued -ReconnectGraceMs 12000 -NoHud:$effectiveNoHud
+        Write-Info "Receiver is listening on port $port"
+
+        $tr = Resolve-N3Transport -AdbExe $adb -Serial $serial -RndisHost $rndisHost -Port $port -UsbAdbOnly:$UsbAdbOnly
+        $didForward = $tr.DidForward
+        Write-Info "Transport: $($tr.Label) ($($tr.Host):$port)"
+
+        if ($selectedEncoder -eq 'dxgi-nvenc') {
+            $bitrateBps = $BitrateMbps * 1000000
+            $senderArgs = @(
+                '--host', $tr.Host,
+                '--port', "$port",
+                '--fps', "$Fps",
+                '--max-fps', "$Fps",
+                '--width', "$Width",
+                '--height', "$Height",
+                '--bitrate', "$bitrateBps",
+                '--gop', '120',
+                '--idr-refresh-sec', "$($profile.IdrRefreshSec)",
+                '--reconnect-sec', '10',
+                '--output', "$OutputIdx"
+            )
+            if ($DurationSec -gt 0) {
+                $senderArgs += @('--duration', "$DurationSec")
             }
-        } finally {
-            $streamer.Dispose()
+            Write-Info "Starting dxgi-nvenc stream (${Width}x${Height}@${Fps}fps, ${BitrateMbps}Mbps, idrRefresh=$($profile.IdrRefreshSec)s). Press Ctrl+C to stop."
+            & $nativeSender @senderArgs
+            $ec = $LASTEXITCODE
+            Write-Info "Sender exited with code $ec"
+            if ($ec -ne 0) { throw "n3_dxgi_nvenc exited with code $ec" }
+        } else {
+            $ffArgs = Build-N3FfmpegArgs -Mode $selectedEncoder -OutputIdx $OutputIdx -AdapterVendorId $targetOut.VendorId -Width $Width -Height $Height -Fps $Fps -BitrateMbps $BitrateMbps -Gop 120 -VbvDivisor $profile.VbvDivisor
+            Write-Info "Starting $selectedEncoder stream (${Width}x${Height}@${Fps}fps, ${BitrateMbps}Mbps, vbvDiv=$($profile.VbvDivisor)). Press Ctrl+C to stop."
+            $streamer = New-Object N3FfmpegStreamer($ffmpegExe, $ffArgs, $tr.Host, $port)
+            try {
+                $ec = $streamer.Run($DurationSec, $true)
+                if ($ec -ne 0) {
+                    throw "$selectedEncoder streamer failed (code $ec): $($streamer.LastError)"
+                }
+            } finally {
+                $streamer.Dispose()
+            }
+        }
+    } finally {
+        if ($didModifyDevice) {
+            Write-Info 'Cleaning up receiver and restoring stock DJI UI...'
+            $ui = Stop-N3ReceiverAndRestoreUi -AdbExe $adb -Serial $serial -Port $port -DidForward $didForward -RestoreUi $stockUiStopped
+            if ($ui) {
+                Write-Info "Stock UI status: init.svc.dji_glasses=$ui"
+            }
         }
     }
 } finally {
-    if ($didModifyDevice) {
-        Write-Info 'Cleaning up receiver and restoring stock DJI UI...'
-        $ui = Stop-N3ReceiverAndRestoreUi -AdbExe $adb -Serial $serial -Port $port -DidForward $didForward -RestoreUi $stockUiStopped
-        if ($ui) {
-            Write-Info "Stock UI status: init.svc.dji_glasses=$ui"
-        }
+    if ($extWatchdog) {
+        Stop-N3ExternalWatchdog -Watchdog $extWatchdog
+    }
+    if ($didSwitchProjection) {
+        Write-Info 'Restoring laptop to single-screen mode (DisplaySwitch /internal)...'
+        try { & DisplaySwitch.exe /internal } catch {}
     }
 }

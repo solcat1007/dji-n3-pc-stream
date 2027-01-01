@@ -3,8 +3,8 @@
 将 Windows 电脑画面以 **1080p60 低延迟** 有线投屏到 **DJI Goggles N3** 飞行眼镜的一键启动工具集：
 - 支持 **NVIDIA / Intel / AMD 全系显卡及通用 CPU 软编**
 - 内置 **三级延迟优化档位**（`ultra` / `balanced` / `quality`），可进一步压低显示队列与网络发送延迟
-- 提供 **防窥虚拟副屏模式**（主屏黑底防窥遮罩，副屏 1:1 点对点投给眼镜）
-- 新增 **N3 陀螺仪 & 空间锚定小组件中心**（人工地平仪、空间屏幕定位 / 3 屏环绕、OpenTrack UDP `4242` 头追桥接、飞行手柄/游戏手柄联动）
+- 提供 **全投影模式适配（`Win + P` 全支持）**：`扩展 + 防窥黑屏`、`扩展普通`、`复制同屏`、`仅第二屏（电脑实体屏彻底熄灭，含崩溃/断线自动恢复看门狗）`、`仅电脑屏直投`，支持启动选择与投屏中热切换
+- 新增 **N3 陀螺仪 & DJI RC Motion 3 手柄控制中心**：原生 `WinUSB` + `DUML v1` 直连 `RC Motion 3`（63 Hz 实时读取摇杆/扳机/电量），支持 **头追瞄准 + 扳机抓拖任意窗口**、**空中鼠标**、**影音控制**、**OpenTrack UDP `4242`** 与 **XInput/WinMM 通用手柄**
 
 全程仅在眼镜临时目录 `/data/local/tmp/odji/` 运行接收端，**零 `/system`、`/vendor` 分区写入**；退出或拔线后自动恢复大疆原厂界面。
 
@@ -65,28 +65,57 @@
 
 ---
 
-## N3 陀螺仪 & 空间锚定小组件中心
+## Windows 全投影模式适配（`Win + P`）
 
-新增 [`scripts/N3-HeadTrack-Hub.ps1`](scripts/N3-HeadTrack-Hub.ps1)（纯 PowerShell + C# WinForms/GDI+，零额外依赖），包含 4 个实用小组件：
+`Start-N3-Privacy-Stream.ps1` 与 `Start-N3-PC-Stream.ps1` 现已全面适配 Windows 全部投影模式，并支持**投屏中实时热切换**（经 `n3_video0_rx` 的 12 秒重连宽限期无缝切换）与 **本地 UDP IPC（`127.0.0.1:5575`）**：
 
-1. **实时人工地平仪 & 航向罗盘**
-   - 抗锯齿 GDI+ 自绘地平仪（实时反映 Yaw / Pitch / Roll）、航向条、接收频率（Hz）。
-   - 无眼镜时自动支持**模拟预览模式**：直接在表盘上**按住鼠标拖拽**或点击 **「自动转头演示」** 即可体验。
-2. **空间画面锚定 & 3 屏环绕工作台**
-   - 支持 **空间锚定**（画面定在空中某方向，转头不跑）、**3 屏环绕**（左 `-35°` 姿态仪表 · 中 `0°` 主屏 · 右 `+35°` 手柄与时间）、**自由随动** 三种模式。
-   - **定格到当前视线（`Ctrl + Alt + P`）**、**一键回中（`Ctrl + Alt + Home`）**。
-   - 支持**绑定任意真实 Windows 窗口**（播放器/浏览器/工具窗口），通过透视投影平滑移动其屏幕坐标，真正把窗口“钉”在空间里！
-3. **OpenTrack 游戏头追转发（UDP `4242`）**
-   - 输出标准 48 字节 `<6d`（`x, y, z, yaw, pitch, roll`）UDP 包至 `127.0.0.1:4242`，一键对接 MSFS、DCS、欧卡 2、Assetto Corsa 等支持 TrackIR / OpenTrack 的游戏。
-   - 内置反转 **Yaw / Pitch / Roll** 开关与实时发包计数。
-4. **飞行手柄 / 游戏手柄联动（WinMM / ViGEm）**
-   - 即插即用支持 Xbox / 标准 USB 手柄：
-     - **按键 1（A / 扳机）**：一键回中
-     - **按键 2（B / 刹车）**：将画面定格到当前视线方向
-     - **按键 3（X）**：循环切换空间模式（锚定 → 3 屏环绕 → 随动）
-     - **按键 4（Y）**：开启 / 关闭空间画布窗口
-     - **摇杆 X / Y**：微调画面在空间中的偏航/俯仰停放位置
-   - **搭配大疆飞行手柄（RC-N3 / RC Motion 3）说明**：大疆遥控器/穿越摇杆默认不向 Windows 暴露标准 HID 游戏手柄接口，需先通过 [ViGEmBus](https://github.com/nefarius/ViGEmBus) + [DJI-RC-Emulator](https://github.com/deviverr/DJI-RC-Emulator) 映射为虚拟 Xbox 手柄后，本小组件即可自动识别并联动！
+| `-ProjectionMode` | 效果 | 快捷键 | 实机验证（N3 `01.00.13.00`） |
+| --- | --- | :---: | --- |
+| `extend-privacy` | 扩展虚拟 1080p 副屏 + 主屏暗色防窥遮罩（`ESC` 临时隐藏） | `Ctrl + Alt + 1` | 已验证（RTX 3050 `output=1`，`send_ms=0.14–0.39 ms`） |
+| `extend` | 扩展虚拟 1080p 副屏，笔记本主屏正常使用 | `Ctrl + Alt + 2` | 已验证（同 `extend` 管线） |
+| `clone` | 复制同屏，电脑与眼镜显示一致画面 | `Ctrl + Alt + 3` | 已验证（`60.9 fps`，`send_ms=0.09–0.16 ms`） |
+| `external` | **仅第二屏**（电脑实体屏彻底熄灭，独享虚拟 1080p 屏） | `Ctrl + Alt + 4` | 已验证（RTX 3050 `output=0`，`61.1 fps`，`send_ms=0.09–0.15 ms`） |
+| `internal` | 仅电脑屏直投（不切换多屏） | `Ctrl + Alt + 0` | 已验证（`59.2–61.0 fps`） |
+| `ask` | 弹窗自选投影模式、延迟档位与是否同步启动手柄控制中心 | — | 快捷方式直达 |
+
+- **防黑屏三重保险（`external` 模式）**：
+  1. 切换前强制校验 `Virtual Display Driver` 状态正常，否则拒绝熄灭主屏。
+  2. 启动独立隐藏看门狗进程（`Start-N3ExternalWatchdog`），即使主脚本意外崩溃，看门狗也会立刻执行 `DisplaySwitch /internal` 恢复电脑屏幕。
+  3. 投屏断线、退出或按下 **`Ctrl + Alt + Backspace`** 紧急停止热键时，立即自动恢复单屏模式。
+- **其他热键**：`Ctrl + Alt + B` 开关防窥遮罩。
+
+---
+
+## N3 陀螺仪 & DJI RC Motion 3 手柄控制中心
+
+升级后的 [`scripts/N3-HeadTrack-Hub.ps1`](scripts/N3-HeadTrack-Hub.ps1) + [`scripts/N3ControllerCommon.ps1`](scripts/N3ControllerCommon.ps1)（纯 PowerShell + C# WinForms/GDI+，按 `Per-Monitor DPI V2` 像素对齐）支持：
+
+### 1. 手柄输入引擎（按优先级自动识别）
+1. **DJI RC Motion 3 (`rc221`, USB `2CA3:1021` `MI_00`)**：
+   - 运行 [`scripts/Install-Motion3-WinUsb.ps1`](scripts/Install-Motion3-WinUsb.ps1)（一次性管理员 UAC）可将微软系统自带签名的 `WinUSB` 驱动绑定到手柄 `BULK Interface`（无需第三方驱动或自签证书，**不修改手柄与眼镜任何固件**）。
+   - 通过内置 `libusb-1.0.dll` + 精准实现的 `DUML v1` 编解码器（`sender=0x0A -> 0x06`, `06/F5` 轮询）以 **~63 Hz** 实时读取摇杆/扳机遥测与电池电量（`06/1E`，实机已验证读到 `98%`）。
+   - 面板内置 **「摇杆回中校准」** 与 **轴映射切换**（`A0/A1/A2`），并实时展示附加推送帧以便排查或扩展按键。
+2. **XInput 手柄**（Xbox / ViGEm 映射手柄）
+3. **WinMM 通用 USB 手柄**（DirectInput / 飞行模拟器摇杆）
+
+### 2. 5 种眼镜内控屏与交互模式
+- **头追瞄准 + 手柄抓拖（推荐）**：转头移动准星对准任意窗口，**按住扳机超过 `0.18s` 即可免瞄标题栏直接抓取并拖动整窗**，松手放置；短按扳机 = 左键单击。
+- **手柄空中鼠标**：摇杆平滑移动光标，扳机短按/长按 = 单击/拖选，副键 = 右键，滚轮键 = 滚动。
+- **混合精调**：头追粗瞄 + 摇杆微调停放位置。
+- **影音看剧模式**：扳机 = 播放/暂停，副键 = 全屏（`F`），左右 = 快退/快进，上下 = 音量加减。
+- **仅空间锚定（不接管鼠标）**：安全关闭鼠标接管，随时把鼠标还给实体设备。
+
+### 3. 快捷热键 & 准星 OSD
+- **`Ctrl + Alt + S`**：一键暂停 / 恢复手柄控鼠（安全逃生开关）
+- **`Ctrl + Alt + Home`**：一键回中
+- **`Ctrl + Alt + P`**：定格到当前视线
+- **`Ctrl + Alt + G`**：把当前激活窗口一键丢进眼镜屏幕
+- 支持 **透明穿透瞄准准星**（`WS_EX_TRANSPARENT | WS_EX_NOACTIVATE`，绝不拦截点击）与 **自动淡出角标 OSD**。
+
+### 4. 空间小组件（原有能力全部保留）
+- **实时人工地平仪 & 航向罗盘**（无眼镜时可拖拽表盘或开启「自动转头演示」）
+- **空间画面锚定 & 3 屏环绕工作台**（并支持绑定真实 Windows 窗口）
+- **OpenTrack 游戏头追转发（UDP `4242`）**（48 字节 `<6d`，支持 Yaw/Pitch/Roll 反转）
 
 > **关于固件与 `n3_head_rx` 实机说明**：
 > - 本仓库不打包第三方二进制。如需启用 N3 实时陀螺仪（TCP `5573`），可运行 [`scripts/Get-N3-HeadRx.ps1`](scripts/Get-N3-HeadRx.ps1) 从 OpenN3Display 上游下载并自动 SHA-256 校验 `n3_head_rx` 至 `$OpenN3Dir\bin\n3_head_rx`；此后启动 `N3-HeadTrack-Hub.ps1` 会自动推送、配置 SELinux 标签并安全启停。
@@ -99,11 +128,13 @@
 
 | 文件 | 说明 |
 | --- | --- |
-| [`scripts/N3StreamCommon.ps1`](scripts/N3StreamCommon.ps1) | 公共引擎：DXGI 枚举、全显卡探测、低延迟档位配置、单次合包 C# FFmpeg TCP 推流器、ADB 管理 |
-| [`scripts/Start-N3-Privacy-Stream.ps1`](scripts/Start-N3-Privacy-Stream.ps1) | **防窥副屏模式**（默认 `ultra` 低延迟，主屏黑底遮罩 + 实时码率/帧率显示） |
-| [`scripts/Start-N3-PC-Stream.ps1`](scripts/Start-N3-PC-Stream.ps1) | **全屏镜像模式**（默认 `balanced` 档位，支持 `-LatencyMode ultra`） |
+| [`scripts/N3StreamCommon.ps1`](scripts/N3StreamCommon.ps1) | 公共引擎：DXGI 枚举、投影模式管理（`/internal` `/clone` `/extend` `/external` + 断电看门狗）、全显卡探测、低延迟档位、单次合包 C# FFmpeg 推流器、ADB 管理 |
+| [`scripts/N3ControllerCommon.ps1`](scripts/N3ControllerCommon.ps1) | 手柄与桌面交互引擎：DUML v1 编解码器、RC Motion 3（`libusb-1.0.dll`）、XInput/WinMM 统一抽象、DPI V2 鼠标/媒体按键/任意窗口免标题栏抓拖 |
+| [`scripts/Install-Motion3-WinUsb.ps1`](scripts/Install-Motion3-WinUsb.ps1) | 一键为 RC Motion 3 (`2CA3:1021 MI_00`) 绑定微软内置签名 `WinUSB` 驱动（PC 端单次 UAC，不改固件） |
+| [`scripts/Start-N3-Privacy-Stream.ps1`](scripts/Start-N3-Privacy-Stream.ps1) | **全投影模式投屏与防窥控制中心**（支持 `ask` 模式选择、`extend-privacy`/`extend`/`clone`/`external`/`internal` 热切换与 IPC UDP `5575`） |
+| [`scripts/Start-N3-PC-Stream.ps1`](scripts/Start-N3-PC-Stream.ps1) | **命令行直投模式**（支持 `-ProjectionMode` 与 `-LatencyMode ultra`） |
 | [`scripts/Test-N3-Encoders.ps1`](scripts/Test-N3-Encoders.ps1) | 一键检测本机显卡、DXGI 输出、5 种编码器与 N3 连通性 |
-| [`scripts/N3-HeadTrack-Hub.ps1`](scripts/N3-HeadTrack-Hub.ps1) | **N3 陀螺仪 & 空间锚定小组件中心**（支持 `-Simulate` 与 `-SelfTest`） |
+| [`scripts/N3-HeadTrack-Hub.ps1`](scripts/N3-HeadTrack-Hub.ps1) | **N3 陀螺仪 & RC Motion 3 手柄控制中心**（支持 `-Simulate` 与 `-SelfTest`） |
 | [`scripts/Get-N3-HeadRx.ps1`](scripts/Get-N3-HeadRx.ps1) | 从 OpenN3Display 上游下载并校验 `n3_head_rx`（SHA-256 固定校验） |
 | [`LICENSE`](LICENSE) | MIT 开源协议（仅针对本仓库脚本） |
 
@@ -118,8 +149,17 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File ".\scripts\Test-N3-Encod
 
 ### 2. 低延迟投屏
 ```powershell
+# 弹窗自选投影模式并同步启动陀螺仪 & 手柄控制中心
+powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File ".\scripts\Start-N3-Privacy-Stream.ps1" -ProjectionMode ask -LaunchHub
+
 # 防窥副屏 + 最低延迟档位（推荐）
-powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File ".\scripts\Start-N3-Privacy-Stream.ps1" -LatencyMode ultra
+powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File ".\scripts\Start-N3-Privacy-Stream.ps1" -ProjectionMode extend-privacy -LatencyMode ultra
+
+# 仅第二屏（电脑实体屏彻底熄灭，含崩溃/断线自动恢复）
+powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File ".\scripts\Start-N3-Privacy-Stream.ps1" -ProjectionMode external -LatencyMode ultra
+
+# 复制同屏
+powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File ".\scripts\Start-N3-Privacy-Stream.ps1" -ProjectionMode clone -LatencyMode ultra
 
 # 全屏镜像 + 最低延迟 + 指定 Intel 核显 QSV
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File ".\scripts\Start-N3-PC-Stream.ps1" -LatencyMode ultra -Encoder qsv-zc

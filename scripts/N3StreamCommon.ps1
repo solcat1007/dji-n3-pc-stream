@@ -753,11 +753,13 @@ function Start-N3Receiver {
         [int]$Height,
         [int]$NFrames = 6,
         [int]$MaxQueued = 2,
+        [int]$ReconnectGraceMs = 12000,
         [switch]$NoHud
     )
     $portHex = '{0:X4}' -f $Port
     $hudFlag = if ($NoHud) { '' } else { ' --hud' }
-    $launchCmd = "nohup $RemoteRx --port $Port --width $Width --height $Height --nframes $NFrames --max-queued $MaxQueued$hudFlag > $RemoteLog 2>&1 </dev/null &"
+    $graceFlag = if ($ReconnectGraceMs -gt 0) { " --reconnect-grace-ms $ReconnectGraceMs" } else { '' }
+    $launchCmd = "nohup $RemoteRx --port $Port --width $Width --height $Height --nframes $NFrames --max-queued $MaxQueued$graceFlag$hudFlag > $RemoteLog 2>&1 </dev/null &"
     $goRes = Invoke-AdbRaw $AdbExe @('-s', $Serial, 'shell', $launchCmd)
     if ($goRes.ExitCode -ne 0) { throw "Failed to launch receiver: $($goRes.Output)" }
 
@@ -815,4 +817,188 @@ function Resolve-N3Transport([string]$AdbExe, [string]$Serial, [string]$RndisHos
     $fwdRes = Invoke-AdbRaw $AdbExe @('-s', $Serial, 'forward', "tcp:$Port", "tcp:$Port")
     if ($fwdRes.ExitCode -ne 0) { throw "adb forward failed: $($fwdRes.Output)" }
     return [PSCustomObject]@{ Host = '127.0.0.1'; Label = 'USB ADB 转发'; DidForward = $true }
+}
+
+function Test-N3VirtualDisplayReady {
+    try {
+        $devs = Get-CimInstance Win32_PnPEntity -Filter "PNPClass='Display'" -ErrorAction Stop
+        foreach ($d in $devs) {
+            if (($d.Name -match 'Virtual Display|IddSampleDriver|VDD' -or $d.PNPDeviceID -match '^ROOT\\DISPLAY') -and $d.Status -eq 'OK') {
+                return $true
+            }
+        }
+    } catch {}
+    return $false
+}
+
+function Set-N3ProjectionMode {
+    param(
+        [Parameter(Mandatory = $true)]
+        [ValidateSet('internal', 'clone', 'extend', 'external')]
+        [string]$Mode,
+        [int]$Width = 1920,
+        [int]$Height = 1080,
+        [int]$Fps = 60,
+        [int]$TimeoutSec = 6
+    )
+
+    if ($Mode -in @('extend', 'external')) {
+        if (-not (Test-N3VirtualDisplayReady)) {
+            throw '未检测到正常运行的 Virtual Display Driver 虚拟显示器，已阻止切换到扩展/仅第二屏模式以防止黑屏。'
+        }
+    }
+
+    & DisplaySwitch.exe "/$Mode"
+    $deadline = (Get-Date).AddSeconds($TimeoutSec)
+    $picked = $null
+
+    while ((Get-Date) -lt $deadline) {
+        $outs = [N3DisplayHelper]::GetDesktopOutputs()
+        if ($outs -and $outs.Count -gt 0) {
+            switch ($Mode) {
+                'internal' {
+                    $picked = $outs | Where-Object { $_.IsPrimary } | Select-Object -First 1
+                    if (-not $picked) { $picked = $outs | Select-Object -First 1 }
+                    if ($outs.Count -eq 1) { break }
+                }
+                'clone' {
+                    $picked = $outs | Where-Object { $_.IsPrimary } | Select-Object -First 1
+                    if (-not $picked) { $picked = $outs | Select-Object -First 1 }
+                    if ($picked) { break }
+                }
+                'extend' {
+                    $sec = $outs | Where-Object { -not $_.IsPrimary }
+                    if ($sec) {
+                        $picked = $sec | Where-Object { $_.Width -eq $Width -and $_.Height -eq $Height } | Select-Object -First 1
+                        if (-not $picked) { $picked = $sec | Select-Object -First 1 }
+                        break
+                    }
+                }
+                'external' {
+                    if ($outs.Count -eq 1) {
+                        $only = $outs[0]
+                        if ($only.Width -eq $Width -and $only.Height -eq $Height) {
+                            $picked = $only
+                            break
+                        }
+                        # Also accept non-native laptop panel (e.g. if laptop is 2560x1600)
+                        if ($only.Width -ne 2560 -or $only.Height -ne 1600) {
+                            $picked = $only
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        Start-Sleep -Milliseconds 350
+    }
+
+    if (-not $picked) {
+        $outsFinal = [N3DisplayHelper]::GetDesktopOutputs()
+        if ($Mode -eq 'internal' -and $outsFinal.Count -gt 0) {
+            $picked = $outsFinal | Select-Object -First 1
+        } elseif ($Mode -eq 'external' -and $outsFinal.Count -eq 1) {
+            $picked = $outsFinal[0]
+        } else {
+            throw "切换投影模式 /$Mode 超时，当前活动显示器数量=$($outsFinal.Count)"
+        }
+    }
+
+    if ($Mode -in @('extend', 'external')) {
+        if ($picked.Width -ne $Width -or $picked.Height -ne $Height -or $picked.RefreshHz -ne $Fps) {
+            [void][N3DisplayHelper]::SetResolution($picked.DeviceName, $Width, $Height, $Fps)
+            Start-Sleep -Milliseconds 700
+            $outsAfter = [N3DisplayHelper]::GetDesktopOutputs()
+            $ref = $outsAfter | Where-Object { $_.DeviceName -eq $picked.DeviceName } | Select-Object -First 1
+            if ($ref) { $picked = $ref }
+        }
+    }
+
+    $allScreens = [System.Windows.Forms.Screen]::AllScreens
+    $priScreen = [System.Windows.Forms.Screen]::PrimaryScreen
+    $secScreen = $allScreens | Where-Object { -not $_.Primary } | Select-Object -First 1
+    $virtBounds = if ($Mode -eq 'external' -or -not $secScreen) { $priScreen.Bounds } else { $secScreen.Bounds }
+
+    return [PSCustomObject]@{
+        Mode          = $Mode
+        Output        = $picked
+        PrimaryBounds = $priScreen.Bounds
+        VirtualBounds = $virtBounds
+    }
+}
+
+function Start-N3ExternalWatchdog {
+    param(
+        [int]$ParentPid = $PID
+    )
+    $flagFile = Join-Path $env:TEMP "n3_watchdog_${ParentPid}.stop"
+    if (Test-Path -LiteralPath $flagFile) {
+        Remove-Item -LiteralPath $flagFile -Force -ErrorAction SilentlyContinue
+    }
+    $cmd = @"
+`$parentPid = $ParentPid
+`$flag = '$flagFile'
+try {
+    `$p = Get-Process -Id `$parentPid -ErrorAction SilentlyContinue
+    if (`$p) { `$p.WaitForExit() }
+} catch {}
+if (-not (Test-Path -LiteralPath `$flag)) {
+    try { & DisplaySwitch.exe /internal } catch {}
+} else {
+    Remove-Item -LiteralPath `$flag -Force -ErrorAction SilentlyContinue
+}
+"@
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($cmd))
+    $proc = Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile','-WindowStyle','Hidden','-EncodedCommand',$encoded -PassThru -WindowStyle Hidden
+    return [PSCustomObject]@{
+        Process  = $proc
+        FlagFile = $flagFile
+    }
+}
+
+function Stop-N3ExternalWatchdog {
+    param(
+        $Watchdog
+    )
+    if (-not $Watchdog) { return }
+    try {
+        if ($Watchdog.FlagFile) {
+            Set-Content -LiteralPath $Watchdog.FlagFile -Value 'ok' -Force -ErrorAction SilentlyContinue
+        }
+        if ($Watchdog.Process -and -not $Watchdog.Process.HasExited) {
+            [void]$Watchdog.Process.WaitForExit(1500)
+        }
+    } catch {}
+}
+
+function Test-N3ReceiverListening {
+    param(
+        [string]$AdbExe,
+        [string]$Serial,
+        [int]$Port = 5572
+    )
+    $portHex = '{0:X4}' -f $Port
+    $tcpRes = Invoke-AdbRaw $AdbExe @('-s', $Serial, 'shell', "grep -i ':$portHex .* 0A ' /proc/net/tcp /proc/net/tcp6 2>/dev/null")
+    return ($tcpRes.ExitCode -eq 0 -and [bool]$tcpRes.Output)
+}
+
+function Restart-N3ReceiverIfNeeded {
+    param(
+        [string]$AdbExe,
+        [string]$Serial,
+        [string]$RemoteRx,
+        [string]$RemoteLog,
+        [int]$Port = 5572,
+        [int]$Width = 1920,
+        [int]$Height = 1080,
+        [int]$NFrames = 6,
+        [int]$MaxQueued = 2,
+        [int]$ReconnectGraceMs = 12000,
+        [switch]$NoHud
+    )
+    if (Test-N3ReceiverListening -AdbExe $AdbExe -Serial $Serial -Port $Port) {
+        return $false
+    }
+    Start-N3Receiver -AdbExe $AdbExe -Serial $Serial -RemoteRx $RemoteRx -RemoteLog $RemoteLog -Port $Port -Width $Width -Height $Height -NFrames $NFrames -MaxQueued $MaxQueued -ReconnectGraceMs $ReconnectGraceMs -NoHud:$NoHud
+    return $true
 }
