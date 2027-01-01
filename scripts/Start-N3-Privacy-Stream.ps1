@@ -451,7 +451,8 @@ try {
     for ($i = 0; $i -lt $modeBtns.Count; $i++) {
         $b = $modeBtns[$i]
         $b.Size = New-Object System.Drawing.Size(148, 38)
-        $b.Location = New-Object System.Drawing.Point(36 + $i * 160, 208)
+        $bx = [int](36 + $i * 160)
+        $b.Location = New-Object System.Drawing.Point($bx, 208)
         $b.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
         $b.FlatAppearance.BorderColor = [System.Drawing.Color]::FromArgb(62, 72, 88)
         $b.BackColor = [System.Drawing.Color]::FromArgb(26, 32, 42)

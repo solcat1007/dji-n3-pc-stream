@@ -725,7 +725,8 @@ for ($i = 0; $i -lt $pbtns.Count; $i++) {
     $b = $pbtns[$i]
     $row = [Math]::Floor($i / 3); $col = $i % 3
     $b.Size = New-Object System.Drawing.Size(138, 30)
-    $b.Location = New-Object System.Drawing.Point(14 + $col * 145, 26 + $row * 34)
+    $bx = [int](14 + $col * 145); $by = [int](26 + $row * 34)
+    $b.Location = New-Object System.Drawing.Point($bx, $by)
     $b.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
     $b.BackColor = if ($i -eq 3) { [System.Drawing.Color]::FromArgb(120, 82, 34) } else { [System.Drawing.Color]::FromArgb(36, 44, 58) }
     $b.ForeColor = [System.Drawing.Color]::White
@@ -1077,7 +1078,7 @@ $timer.Add_Tick({
                 [N3DesktopControl]::MoveCursorInRect($ix, $iy, $tr)
             }
             if ($chkReticle.Checked) {
-                $reticle.Location = New-Object System.Drawing.Point($ix - 14, $iy - 14)
+                $reticle.Location = New-Object System.Drawing.Point([int]($ix - 14), [int]($iy - 14))
                 if (-not $reticle.Visible) { $reticle.Show() }
             }
 
